@@ -37,15 +37,33 @@ struct LatestJsonPayload {
 
 fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64, Option<String>)> {
     let trimmed = v.trim().trim_start_matches(['v', 'V']);
-    let (core, pre) = match trimmed.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string())),
-        None => (trimmed, None),
+    let without_build = trimmed.split_once('+').map(|(a, _)| a).unwrap_or(trimmed);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+        _ => (without_build, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     Some((major, minor, patch, pre))
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    for (pa, pb) in a_parts.iter().zip(b_parts.iter()) {
+        if pa == pb {
+            continue;
+        }
+        match (pa.parse::<u64>(), pb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => return na.cmp(&nb),
+            (Ok(_), Err(_)) => return std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => return std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => return pa.cmp(pb),
+        }
+    }
+    a_parts.len().cmp(&b_parts.len())
 }
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
@@ -55,8 +73,11 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     if (l.0, l.1, l.2) != (c.0, c.1, c.2) {
         return (l.0, l.1, l.2) > (c.0, c.1, c.2);
     }
-    // Stable release is newer than a pre-release of the same triple
-    matches!((c.3, l.3), (Some(_), None))
+    match (&c.3, &l.3) {
+        (Some(_), None) => true,
+        (None, Some(_)) | (None, None) => false,
+        (Some(cp), Some(lp)) => compare_prerelease(lp, cp) == std::cmp::Ordering::Greater,
+    }
 }
 
 pub fn parse_latest_manifest(current: &str, raw_json: &str) -> Result<ManifestUpdateInfo, String> {
@@ -113,6 +134,10 @@ mod tests {
         assert!(is_newer_version("0.1.0", "0.2.0"));
         assert!(is_newer_version("0.1.0", "v0.1.1"));
         assert!(is_newer_version("0.1.0-beta.1", "0.1.0"));
+        assert!(is_newer_version("0.1.0-beta.1", "0.1.0-beta.2"));
+        assert!(is_newer_version("0.1.0-beta.2", "0.1.0-beta.10"));
+        assert!(is_newer_version("0.1.0-alpha.1", "0.1.0-beta.1"));
+        assert!(!is_newer_version("0.1.0-beta.2", "0.1.0-beta.1"));
         assert!(!is_newer_version("0.2.0", "0.2.0"));
         assert!(!is_newer_version("0.2.0", "0.1.9"));
         assert!(!is_newer_version("0.2.0", "0.2.0-rc.1"));

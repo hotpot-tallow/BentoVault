@@ -112,27 +112,37 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
         run: |
           mkdir -p release-artifacts/android
           VERSION=$(node -p "require('./package.json').version")
           RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$RAW_APK" ]; then
+            echo "ERROR: No built Android APK found." >&2
+            exit 1
+          fi
           OUT_APK="release-artifacts/android/BentoVault_${VERSION}_android-arm64.apk"
           BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/aligned.apk
 
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.jks
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
             "$BUILD_TOOLS/apksigner" sign \
-              --ks /tmp/release.jks \
+              --ks /tmp/release.keystore \
+              --ks-type PKCS12 \
               --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
               --ks-key-alias "$ANDROID_KEY_ALIAS" \
               --key-pass "pass:${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
               --out "$OUT_APK" \
               /tmp/aligned.apk
-            rm -f /tmp/release.jks /tmp/aligned.apk
-            echo "Signed release APK with fixed keystore."
+            "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
+            rm -f /tmp/release.keystore /tmp/aligned.apk
+            echo "Signed and verified release APK with fixed PKCS12 keystore."
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "ERROR: Official tagged releases require ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS secrets so Android users can upgrade in-place." >&2
+            exit 1
           else
-            # Generate an ephemeral installable signing key so the first APK installs cleanly on Android devices
+            # Only allow ephemeral signing for manual non-tag workflow_dispatch test builds
             keytool -genkeypair -v -keystore /tmp/ci-temp.jks -storepass bentovault -keypass bentovault \
               -alias bentovault -keyalg RSA -keysize 2048 -validity 3650 \
               -dname "CN=BentoVault, OU=App, O=BentoVault, L=Local, S=Local, C=CN"
@@ -144,7 +154,7 @@ jobs:
               --out "$OUT_APK" \
               /tmp/aligned.apk
             rm -f /tmp/ci-temp.jks /tmp/aligned.apk
-            echo "Signed APK with ephemeral CI key (add ANDROID_KEYSTORE_* secrets for seamless in-place upgrades)."
+            echo "Signed test APK with ephemeral CI key."
           fi
       - uses: actions/upload-artifact@v4
         with:
@@ -153,6 +163,7 @@ jobs:
 
   publish-release:
     needs: [build-windows, build-linux, build-android]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -163,15 +174,37 @@ jobs:
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           node - <<'EOF'
           const fs = require('node:fs');
           const path = require('node:path');
 
           const pkgVersion = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
-          const tag = (process.env.INPUT_TAG || (process.env.REF_NAME.startsWith('v') ? process.env.REF_NAME : `v${pkgVersion}`)).trim();
+          const tauriVersion = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')).version;
+          const cargoToml = fs.readFileSync('src-tauri/Cargo.toml', 'utf8');
+          const cargoMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+          const cargoVersion = cargoMatch ? cargoMatch[1] : '';
+          const updaterTs = fs.readFileSync('src/lib/updater.ts', 'utf8');
+          const updaterMatch = updaterTs.match(/export const APP_VERSION = '([^']+)';/);
+          const updaterVersion = updaterMatch ? updaterMatch[1] : '';
+          const mcpTs = fs.readFileSync('src/agent/mcpServer.ts', 'utf8');
+          const mcpMatch = mcpTs.match(/name:\s*'bentovault',\s*\r?\n\s*version:\s*'([^']+)'/);
+          const mcpVersion = mcpMatch ? mcpMatch[1] : '';
+          const tag = process.env.REF_NAME.trim();
           const version = tag.replace(/^v/i, '');
+
+          if (
+            pkgVersion !== version ||
+            tauriVersion !== version ||
+            cargoVersion !== version ||
+            updaterVersion !== version ||
+            mcpVersion !== version
+          ) {
+            throw new Error(
+              `Version mismatch before release: tag=${tag}, package.json=${pkgVersion}, tauri.conf.json=${tauriVersion}, Cargo.toml=${cargoVersion}, updater.ts=${updaterVersion}, mcpServer.ts=${mcpVersion}`,
+            );
+          }
+
           const repo = process.env.GITHUB_REPOSITORY;
           const baseDownload = `https://github.com/${repo}/releases/download/${tag}`;
 
@@ -201,18 +234,23 @@ jobs:
 
           const platforms = {};
           const winSig = readSig(winExe);
-          if (winExe && winSig) {
-            platforms['windows-x86_64'] = {
-              url: `${baseDownload}/${encodeURIComponent(winExe)}`,
-              signature: winSig,
-            };
+          if (!winExe || !winSig) {
+            throw new Error(`Missing signed Windows installer artifacts (exe=${winExe}, sig=${Boolean(winSig)})`);
           }
+          platforms['windows-x86_64'] = {
+            url: `${baseDownload}/${encodeURIComponent(winExe)}`,
+            signature: winSig,
+          };
           const linuxSig = readSig(linuxAppImage);
-          if (linuxAppImage && linuxSig) {
-            platforms['linux-x86_64'] = {
-              url: `${baseDownload}/${encodeURIComponent(linuxAppImage)}`,
-              signature: linuxSig,
-            };
+          if (!linuxAppImage || !linuxSig) {
+            throw new Error(`Missing signed Linux AppImage artifacts (appImage=${linuxAppImage}, sig=${Boolean(linuxSig)})`);
+          }
+          platforms['linux-x86_64'] = {
+            url: `${baseDownload}/${encodeURIComponent(linuxAppImage)}`,
+            signature: linuxSig,
+          };
+          if (!androidApk) {
+            throw new Error('Missing signed Android APK artifact');
           }
 
           const latest = {

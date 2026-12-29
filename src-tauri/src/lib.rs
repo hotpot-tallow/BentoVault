@@ -8,19 +8,34 @@ use crate::models::{
     VaultSnapshot, WebDavConfig, WebDavTestResult,
 };
 use crate::updater::ManifestUpdateInfo;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
 fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_config_dir()
-        .map_err(|e| format!("无法获取应用配置目录: {}", e))
+    // On Android, Tauri's app_config_dir() and app_data_dir() both map to the same package dataDir.
+    // Isolate device-config.json inside `<dataDir>/config/` so `<dataDir>/BentoVault/` is a clean
+    // disjoint sibling directory and passes validate_vault_root_dir without conflict.
+    #[cfg(target_os = "android")]
+    {
+        return app
+            .path()
+            .app_data_dir()
+            .map(|d| d.join("config"))
+            .map_err(|e| format!("无法获取应用配置目录: {}", e));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        app.path()
+            .app_config_dir()
+            .map_err(|e| format!("无法获取应用配置目录: {}", e))
+    }
 }
 
 fn active_vault_root(app: &AppHandle) -> Result<(PathBuf, crate::models::DeviceConfig), String> {
     let cfg_dir = config_dir(app)?;
-    let device_cfg = storage::load_device_config(&cfg_dir);
+    let mut device_cfg = storage::load_device_config(&cfg_dir);
     let Some(root_str) = device_cfg.vault_root_path.clone() else {
         return Err("尚未选择本地仓库目录".to_string());
     };
@@ -28,6 +43,8 @@ fn active_vault_root(app: &AppHandle) -> Result<(PathBuf, crate::models::DeviceC
     if !root.exists() {
         return Err(format!("本地仓库目录不存在: {}", root_str));
     }
+    let vault_wd = storage::get_webdav_for_vault(&device_cfg, &root);
+    device_cfg.webdav = vault_wd;
     Ok((root, device_cfg))
 }
 
@@ -53,12 +70,27 @@ fn get_bootstrap_state(app: AppHandle) -> Result<BootstrapState, String> {
         "unknown"
     };
 
+    let default_vault_path = if cfg!(target_os = "android") {
+        app.path()
+            .app_data_dir()
+            .ok()
+            .map(|d| d.join("BentoVault").to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let active_webdav = valid_root
+        .as_ref()
+        .map(|p| storage::get_webdav_for_vault(&device_cfg, Path::new(p)))
+        .unwrap_or_default();
+
     Ok(BootstrapState {
         needs_folder_selection: valid_root.is_none(),
         vault_root_path: valid_root,
+        default_vault_path,
         device_name: device_cfg.device_name,
         platform: platform.to_string(),
-        webdav: device_cfg.webdav,
+        webdav: active_webdav,
     })
 }
 
@@ -76,33 +108,41 @@ async fn init_vault_folder(
     webdav_config: Option<WebDavConfig>,
 ) -> Result<VaultSnapshot, String> {
     let cfg_dir = config_dir(&app)?;
-    let mut device_cfg = storage::load_device_config(&cfg_dir);
+    let mut next_cfg = storage::load_device_config(&cfg_dir);
     let root = PathBuf::from(&folder_path);
+    storage::validate_vault_root_dir(&root, &cfg_dir)?;
     std::fs::create_dir_all(&root).map_err(|e| format!("无法访问或创建所选目录: {}", e))?;
 
-    if let Some(wd) = webdav_config {
-        device_cfg.webdav = wd;
-    }
-    device_cfg.vault_root_path = Some(folder_path.clone());
-    storage::save_device_config(&cfg_dir, &device_cfg)?;
+    // Per-vault WebDAV isolation: use explicitly supplied config (e.g. pull-webdav), else use
+    // this target directory's previously bound WebDAV config, else default paused offline!
+    let target_webdav = match webdav_config {
+        Some(wd) => wd,
+        None => storage::get_webdav_for_vault(&next_cfg, &root),
+    };
+    storage::set_webdav_for_vault(&mut next_cfg, &root, target_webdav.clone());
+    next_cfg.vault_root_path = Some(folder_path.clone());
 
-    match mode.as_str() {
-        "open" => storage::load_vault_from_disk(&root, &device_cfg),
+    // Complete load / pull / init on the target directory BEFORE committing device-config.json
+    // so a failed switch never leaves device-config pointing to an uninitialized directory.
+    let loaded = match mode.as_str() {
+        "open" => storage::load_vault_from_disk(&root, &next_cfg)?,
         "pull-webdav" => {
-            storage::ensure_vault_dirs(&root)?;
-            let blank = seed_snapshot.ok_or("缺少基础仓库骨架")?;
-            let result = webdav::sync_vault_with_webdav(&root, &blank, &device_cfg).await?;
-            Ok(result.snapshot)
+            let result = webdav::pull_initial_vault_from_webdav(&root, &next_cfg).await?;
+            result.snapshot
         }
         _ => {
             // "empty" or "demo"
             let mut snap = seed_snapshot.ok_or("缺少初始化仓库数据")?;
             snap.vault_root_path = folder_path;
-            snap.webdav = device_cfg.webdav.clone();
+            snap.webdav = target_webdav;
+            storage::clear_known_state(&root);
             storage::save_vault_to_disk(&root, &snap)?;
-            storage::load_vault_from_disk(&root, &device_cfg)
+            storage::load_vault_from_disk(&root, &next_cfg)?
         }
-    }
+    };
+
+    storage::save_device_config(&cfg_dir, &next_cfg)?;
+    Ok(loaded)
 }
 
 #[tauri::command]
@@ -115,21 +155,88 @@ fn load_vault_snapshot(app: AppHandle) -> Result<VaultSnapshot, String> {
 fn save_vault_snapshot(app: AppHandle, snapshot: VaultSnapshot) -> Result<(), String> {
     let cfg_dir = config_dir(&app)?;
     let mut device_cfg = storage::load_device_config(&cfg_dir);
-    device_cfg.webdav = snapshot.webdav.clone();
-    storage::save_device_config(&cfg_dir, &device_cfg)?;
-
     let root = match device_cfg.vault_root_path {
         Some(ref p) => PathBuf::from(p),
         None => return Err("尚未选择本地仓库目录".to_string()),
     };
-    storage::save_vault_to_disk(&root, &snapshot)
+
+    if !snapshot.vault_root_path.trim().is_empty()
+        && !storage::same_local_path(&root, Path::new(&snapshot.vault_root_path))
+    {
+        return Err(format!(
+            "快照所属仓库目录与当前活动目录不一致（已阻止跨目录覆盖）：{} != {}",
+            snapshot.vault_root_path,
+            root.display()
+        ));
+    }
+
+    storage::save_vault_to_disk(&root, &snapshot)?;
+    storage::set_webdav_for_vault(&mut device_cfg, &root, snapshot.webdav.clone());
+    storage::save_device_config(&cfg_dir, &device_cfg)
+}
+
+#[tauri::command]
+fn import_vault_files_native(
+    app: AppHandle,
+    folder_path: String,
+    source_paths: Vec<String>,
+    existing_names: Vec<String>,
+) -> Result<Vec<VaultFileItem>, String> {
+    let (root, _) = active_vault_root(&app)?;
+    let existing: HashSet<String> = existing_names
+        .into_iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    storage::import_local_files_to_vault(&root, &folder_path, &source_paths, &existing)
+}
+
+#[tauri::command]
+fn copy_vault_files_native(app: AppHandle, copies: Vec<(String, String)>) -> Result<(), String> {
+    let (root, _) = active_vault_root(&app)?;
+    storage::copy_vault_files_on_disk(&root, &copies)
+}
+
+#[tauri::command]
+fn reset_vault_to_demo_native(
+    app: AppHandle,
+    mut seed_snapshot: VaultSnapshot,
+) -> Result<VaultSnapshot, String> {
+    let cfg_dir = config_dir(&app)?;
+    let (root, mut device_cfg) = active_vault_root(&app)?;
+
+    // 1. Persist paused WebDAV state FIRST so even if saving demo files fails midway,
+    // background sync will never propagate partial deletions to the remote server.
+    let mut paused_webdav = storage::get_webdav_for_vault(&device_cfg, &root);
+    paused_webdav.enabled = false;
+    storage::set_webdav_for_vault(&mut device_cfg, &root, paused_webdav.clone());
+    storage::save_device_config(&cfg_dir, &device_cfg)?;
+
+    seed_snapshot.vault_root_path = root.to_string_lossy().into_owned();
+    seed_snapshot.webdav = paused_webdav;
+    seed_snapshot.sync_status.conflicts.clear();
+
+    // 2. Commit demo vault to disk BEFORE removing old sync manifest / conflict blobs
+    storage::save_vault_to_disk(&root, &seed_snapshot)?;
+
+    let _ = std::fs::remove_file(storage::manifest_path(&root));
+    if let Ok(entries) = std::fs::read_dir(storage::conflicts_dir(&root)) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+
+    storage::load_vault_from_disk(&root, &device_cfg)
 }
 
 #[tauri::command]
 fn save_device_webdav(app: AppHandle, webdav_config: WebDavConfig) -> Result<(), String> {
     let cfg_dir = config_dir(&app)?;
     let mut device_cfg = storage::load_device_config(&cfg_dir);
-    device_cfg.webdav = webdav_config;
+    if let Some(ref p) = device_cfg.vault_root_path.clone() {
+        storage::set_webdav_for_vault(&mut device_cfg, Path::new(p), webdav_config);
+    } else {
+        device_cfg.webdav = webdav_config;
+    }
     storage::save_device_config(&cfg_dir, &device_cfg)
 }
 
@@ -154,13 +261,17 @@ async fn trigger_webdav_sync(
 ) -> Result<SyncRunResult, String> {
     let cfg_dir = config_dir(&app)?;
     let mut device_cfg = storage::load_device_config(&cfg_dir);
-    device_cfg.webdav = snapshot.webdav.clone();
-    storage::save_device_config(&cfg_dir, &device_cfg)?;
-
     let Some(ref root_str) = device_cfg.vault_root_path else {
         return Err("尚未选择本地仓库目录".to_string());
     };
     let root = PathBuf::from(root_str);
+    if !snapshot.vault_root_path.trim().is_empty()
+        && !storage::same_local_path(&root, Path::new(&snapshot.vault_root_path))
+    {
+        return Err("同步快照所属仓库目录与当前活动目录不一致，请先刷新仓库".to_string());
+    }
+    storage::set_webdav_for_vault(&mut device_cfg, &root, snapshot.webdav.clone());
+    storage::save_device_config(&cfg_dir, &device_cfg)?;
     webdav::sync_vault_with_webdav(&root, &snapshot, &device_cfg).await
 }
 
@@ -191,7 +302,14 @@ fn open_vault_file_native(app: AppHandle, relative_path: String) -> Result<Strin
     if !full_path.exists() {
         return Err("本地尚无该文件，请先从 WebDAV 下载缓存".to_string());
     }
-    let path_str = full_path.to_string_lossy().into_owned();
+    let canon_root = std::fs::canonicalize(&root)
+        .map_err(|e| format!("无法解析仓库根目录: {}", e))?;
+    let canon_file = std::fs::canonicalize(&full_path)
+        .map_err(|e| format!("无法解析目标文件路径: {}", e))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("禁止打开仓库目录之外的符号链接或越权路径".to_string());
+    }
+    let path_str = canon_file.to_string_lossy().into_owned();
     app.opener()
         .open_path(&path_str, None::<&str>)
         .map_err(|e| format!("无法调用本机程序打开文件: {}", e))?;
@@ -239,6 +357,9 @@ pub fn run() {
             load_vault_snapshot,
             save_vault_snapshot,
             save_device_webdav,
+            import_vault_files_native,
+            copy_vault_files_native,
+            reset_vault_to_demo_native,
             scan_external_changes,
             test_webdav_connection_cmd,
             trigger_webdav_sync,

@@ -6,7 +6,6 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
-import { createPortal } from 'react-dom';
 import {
   LayoutGrid,
   Cpu,
@@ -261,6 +260,7 @@ export function Modal({
   footer,
   extra,
   onClose,
+  dismissible = true,
 }: {
   title: string;
   children: ReactNode;
@@ -268,10 +268,12 @@ export function Modal({
   footer?: ReactNode;
   extra?: ReactNode;
   onClose?: () => void;
+  dismissible?: boolean;
 }) {
   const { open } = useVault();
   const ref = useRef<HTMLDialogElement>(null);
   function close() {
+    if (!dismissible) return;
     if (
       !ref.current?.querySelector('[data-dirty="true"]') ||
       window.confirm('还有修改没有保存，确定放弃修改并关闭？')
@@ -291,6 +293,7 @@ export function Modal({
     <dialog
       ref={ref}
       aria-label={title}
+      data-modal-locked={dismissible ? undefined : 'true'}
       className={cn('modal', wide && 'wide')}
       onCancel={(e) => {
         e.preventDefault();
@@ -305,9 +308,11 @@ export function Modal({
           <h2 className="truncate">{title}</h2>
           <div className="spacer" />
           {extra}
-          <IconButton title="关闭" onClick={close}>
-            <X size={20} />
-          </IconButton>
+          {dismissible && (
+            <IconButton title="关闭" onClick={close}>
+              <X size={20} />
+            </IconButton>
+          )}
         </div>
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-foot">{footer}</div>}
@@ -319,7 +324,6 @@ export function Modal({
 
 /**
  * Full software-window immersive workspace (fills 100% of app window without triggering OS fullscreen).
- * Inside the Android Phone Preview bezel it automatically portals into `#phone-overlay-root`.
  */
 export function FullWorkspace({
   title,
@@ -352,10 +356,6 @@ export function FullWorkspace({
   const backRef = useRef(onBack);
   backRef.current = onBack;
 
-  const phoneHost =
-    typeof document !== 'undefined' ? document.getElementById('phone-overlay-root') : null;
-  const inPhoneFrame = !!phoneHost;
-
   useEffect(() => {
     const el = hostRef.current;
     const focusTarget = el?.querySelector<HTMLElement>('[data-focus]');
@@ -373,19 +373,15 @@ export function FullWorkspace({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const surface = (
+  return (
     <div
       ref={hostRef}
       role="region"
       aria-label={title}
       style={accent ? accentStyle(accent) : undefined}
-      className={cn(
-        'workspace-overlay',
-        inPhoneFrame && 'in-phone',
-        windowed && !mobile && !inPhoneFrame && 'windowed',
-      )}
+      className={cn('workspace-overlay', windowed && !mobile && 'windowed')}
       onClick={(e) => {
-        if (windowed && !mobile && !inPhoneFrame && e.target === e.currentTarget) {
+        if (windowed && !mobile && e.target === e.currentTarget) {
           onBack();
         }
       }}
@@ -410,7 +406,7 @@ export function FullWorkspace({
           <div className="spacer" />
           <div className="line workspace-actions">
             {extra}
-            {allowWindowToggle && !mobile && !inPhoneFrame && (
+            {allowWindowToggle && !mobile && (
               <IconButton
                 title={windowed ? '铺满软件窗口' : '切换为居中窗口'}
                 onClick={() => setWindowed((v) => !v)}
@@ -429,8 +425,6 @@ export function FullWorkspace({
       </div>
     </div>
   );
-
-  return phoneHost ? createPortal(surface, phoneHost) : surface;
 }
 
 export function Popover({

@@ -132,11 +132,59 @@ export function safeJoin(root: string, rel: string): string {
   return path.join(root, ...norm.split('/'));
 }
 
+let atomicSeq = 0;
+
+function sleepSyncMs(ms: number): void {
+  const arr = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(arr, 0, 0, ms);
+}
+
+function validateSafeBoardId(boardId: string): string {
+  const trimmed = boardId.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('.') ||
+    trimmed.includes('..') ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':')
+  ) {
+    throw new Error(`非法看板 ID: ${boardId}`);
+  }
+  return trimmed;
+}
+
 function atomicWriteBuffer(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${base}.${process.pid}.${atomicSeq++}.bvtmp`);
   fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, filePath);
+
+  const retryDelays = [15, 30, 60, 100, 150];
+  let attempt = 0;
+  while (true) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const retryable =
+        process.platform === 'win32' &&
+        (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
+      if (retryable && attempt < retryDelays.length) {
+        sleepSyncMs(retryDelays[attempt++]);
+        continue;
+      }
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
+      // Never delete or truncate destination file directly on replace failure
+      throw err;
+    }
+  }
 }
 
 function slugifyFileName(title: string, fallbackPrefix: string): string {
@@ -187,48 +235,63 @@ export function loadVaultSnapshotFromDisk(vaultRoot: string): VaultSnapshot {
   const cards: BentoCard[] = [];
 
   for (const board of meta.boards) {
-    const boardPath = path.join(vaultRoot, 'boards', `${board.id}.json`);
+    const safeBoardId = validateSafeBoardId(board.id);
+    const boardPath = path.join(vaultRoot, 'boards', `${safeBoardId}.json`);
     if (!fs.existsSync(boardPath)) continue;
     const boardFile = JSON.parse(fs.readFileSync(boardPath, 'utf8')) as BoardDiskFile;
     for (const card of boardFile.cards) {
       if (card.type === 'guide') {
         for (const guide of card.data.guides) {
-          try {
-            const mdPath = safeJoin(vaultRoot, guide.filePath);
-            if (fs.existsSync(mdPath)) {
+          const mdPath = safeJoin(vaultRoot, guide.filePath);
+          if (fs.existsSync(mdPath)) {
+            try {
               guide.markdown = fs.readFileSync(mdPath, 'utf8');
+            } catch (err) {
+              throw new Error(
+                `无法读取攻略文件 (${guide.filePath}): ${err instanceof Error ? err.message : String(err)}`,
+              );
             }
-          } catch {
-            // Keep existing value
           }
         }
       } else if (card.type === 'cheatsheet') {
-        try {
-          const tblPath = safeJoin(vaultRoot, card.data.tablePath);
-          if (fs.existsSync(tblPath)) {
-            const tbl = JSON.parse(fs.readFileSync(tblPath, 'utf8')) as TableDiskFile;
+        const tblPath = safeJoin(vaultRoot, card.data.tablePath);
+        if (fs.existsSync(tblPath)) {
+          let rawTbl: string;
+          try {
+            rawTbl = fs.readFileSync(tblPath, 'utf8');
+          } catch (err) {
+            throw new Error(
+              `无法读取速查表文件 (${card.data.tablePath}): ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          try {
+            const tbl = JSON.parse(rawTbl) as TableDiskFile;
             card.data.viewMode = tbl.viewMode;
             card.data.columns = tbl.columns;
             card.data.rows = tbl.rows;
+          } catch (err) {
+            throw new Error(
+              `速查表文件 JSON 损坏，已中止操作以防覆盖 (${card.data.tablePath}): ${err instanceof Error ? err.message : String(err)}`,
+            );
           }
-        } catch {
-          // Keep existing value
         }
       } else if (card.type === 'fileVault') {
         card.data.sortMode = card.data.sortMode ?? 'frequent';
         for (const f of card.data.files) {
-          try {
-            const diskPath = safeJoin(vaultRoot, f.relativePath);
-            if (fs.existsSync(diskPath)) {
-              const stat = fs.statSync(diskPath);
-              f.sizeBytes = stat.size;
-              if (f.syncState === 'remote-only') f.syncState = 'synced';
-              if (isEditableTextCategory(f.category) && stat.size <= MAX_READ_TEXT_BYTES) {
+          const diskPath = safeJoin(vaultRoot, f.relativePath);
+          if (fs.existsSync(diskPath)) {
+            const stat = fs.statSync(diskPath);
+            f.sizeBytes = stat.size;
+            if (f.syncState === 'remote-only') f.syncState = 'synced';
+            if (isEditableTextCategory(f.category) && stat.size <= MAX_READ_TEXT_BYTES) {
+              try {
                 f.textContent = fs.readFileSync(diskPath, 'utf8');
+              } catch (err) {
+                throw new Error(
+                  `无法读取参数文件 (${f.relativePath}): ${err instanceof Error ? err.message : String(err)}`,
+                );
               }
             }
-          } catch {
-            // Ignore unreadable file
           }
         }
       }
@@ -319,7 +382,11 @@ export function saveVaultSnapshotNonDestructive(vaultRoot: string, snapshot: Vau
       for (const f of stripped.data.files) {
         const rel = normalizeRelPath(f.relativePath);
         f.relativePath = rel;
-        if (f.textContent !== undefined && f.syncState !== 'remote-only') {
+        if (
+          typeof f.textContent === 'string' &&
+          isEditableTextCategory(f.category) &&
+          f.syncState !== 'remote-only'
+        ) {
           const diskPath = safeJoin(vaultRoot, rel);
           const existing = fs.existsSync(diskPath) ? fs.readFileSync(diskPath, 'utf8') : null;
           if (existing !== f.textContent) {
@@ -339,7 +406,8 @@ export function saveVaultSnapshotNonDestructive(vaultRoot: string, snapshot: Vau
   }
 
   for (const [boardId, boardCards] of cardsByBoard.entries()) {
-    const boardPath = path.join(vaultRoot, 'boards', `${boardId}.json`);
+    const safeBoardId = validateSafeBoardId(boardId);
+    const boardPath = path.join(vaultRoot, 'boards', `${safeBoardId}.json`);
     const payload: BoardDiskFile = { boardId, cards: boardCards };
     const json = JSON.stringify(payload, null, 2) + '\n';
     const existing = fs.existsSync(boardPath) ? fs.readFileSync(boardPath, 'utf8') : null;
@@ -792,6 +860,10 @@ export class VaultAgentCore {
       if (input.pinnedOffline !== undefined) existing.pinnedOffline = input.pinnedOffline;
       existing.syncState = 'local-modified';
       existing.updatedAt = now;
+      // Clear stale cached textContent so save() never overwrites the newly imported file with old text
+      delete existing.textContent;
+      delete existing.previewDataUrl;
+      delete existing.binaryBase64;
       card.updatedAt = now;
       this.save(snap);
       return { action: 'updated' as const, cardId: card.id, file: existing };

@@ -36,11 +36,47 @@ const nextUpdater = updater.replace(
 );
 fs.writeFileSync(updaterPath, nextUpdater, 'utf8');
 
+// 5. src/agent/mcpServer.ts
+const mcpPath = path.join(root, 'src', 'agent', 'mcpServer.ts');
+if (fs.existsSync(mcpPath)) {
+  const mcp = fs.readFileSync(mcpPath, 'utf8');
+  const nextMcp = mcp.replace(
+    /(name:\s*'bentovault',\s*\r?\n\s*version:\s*')[^']+(')/,
+    `$1${raw}$2`,
+  );
+  fs.writeFileSync(mcpPath, nextMcp, 'utf8');
+}
+
+// 6. package-lock.json (root project entry)
+const pkgLockPath = path.join(root, 'package-lock.json');
+if (fs.existsSync(pkgLockPath)) {
+  const lock = JSON.parse(fs.readFileSync(pkgLockPath, 'utf8'));
+  lock.version = raw;
+  if (lock.packages && lock.packages['']) {
+    lock.packages[''].version = raw;
+  }
+  fs.writeFileSync(pkgLockPath, JSON.stringify(lock, null, 2) + '\n', 'utf8');
+}
+
+// 7. src-tauri/Cargo.lock (bentovault package entry)
+const cargoLockPath = path.join(root, 'src-tauri', 'Cargo.lock');
+if (fs.existsSync(cargoLockPath)) {
+  const cargoLock = fs.readFileSync(cargoLockPath, 'utf8');
+  const nextCargoLock = cargoLock.replace(
+    /(name = "bentovault"\r?\nversion = ")[^"]+(")/,
+    `$1${raw}$2`,
+  );
+  fs.writeFileSync(cargoLockPath, nextCargoLock, 'utf8');
+}
+
 console.log(`已同步版本号为 v${raw}:`);
 console.log('  - package.json');
+console.log('  - package-lock.json');
 console.log('  - src-tauri/tauri.conf.json');
 console.log('  - src-tauri/Cargo.toml');
+console.log('  - src-tauri/Cargo.lock');
 console.log('  - src/lib/updater.ts');
+console.log('  - src/agent/mcpServer.ts');
 console.log('');
 console.log('下一步发布三端自动更新版本：');
 console.log(`  git add -A && git commit -m "release: v${raw}"`);

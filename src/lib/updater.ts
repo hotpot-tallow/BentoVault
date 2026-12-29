@@ -3,7 +3,7 @@ import type { Update } from '@tauri-apps/plugin-updater';
 import { isTauriRuntime } from '@/services/mockVaultService';
 import type { BootstrapState } from '@/types/vault';
 
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.1.1';
 export const RELEASE_REPO = 'hotpot-tallow/BentoVault';
 
 export function getLatestManifestUrl(repo = RELEASE_REPO): string {

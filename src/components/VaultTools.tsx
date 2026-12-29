@@ -141,7 +141,18 @@ const themeOptions = [
 ] as const;
 
 export function Settings() {
-  const { vault, open, change, notify, availableUpdate, setAvailableUpdate } = useVault();
+  const {
+    vault,
+    open,
+    change,
+    applyExternalSnapshot,
+    replaceVault,
+    canAcceptExternalReload,
+    platform,
+    notify,
+    availableUpdate,
+    setAvailableUpdate,
+  } = useVault();
   const [config, setConfig] = useState(vault.webdav);
   const [theme, setTheme] = useState<ThemePreference>(vault.theme);
   const [resetting, setResetting] = useState(false);
@@ -159,7 +170,11 @@ export function Settings() {
       ...s,
       theme,
       webdav: config,
-      syncStatus: { ...s.syncStatus, kind: config.enabled ? 'idle' : 'offline' },
+      syncStatus: {
+        ...s.syncStatus,
+        kind: config.enabled ? 'idle' : 'offline',
+        message: config.enabled ? s.syncStatus.message : '本地离线模式（未启用 WebDAV）',
+      },
     }));
     open(null);
     notify('已保存仓库设置');
@@ -182,19 +197,19 @@ export function Settings() {
     }
   }
   async function switchFolder() {
+    if (!canAcceptExternalReload()) {
+      notify('当前有尚未保存或保存失败的改动，请先保存后再切换仓库目录');
+      return;
+    }
     try {
       const selected = await vaultService.pickVaultFolder();
       if (!selected) return;
       const info = await vaultService.inspectVaultFolder(selected);
+      // Do NOT carry over the previous vault's WebDAV config into another local repository
       const next = info.hasExistingVault
-        ? await vaultService.initVaultFolder(selected, 'open', undefined, config)
-        : await vaultService.initVaultFolder(
-            selected,
-            'empty',
-            createEmptyVault(selected),
-            config,
-          );
-      change(() => next);
+        ? await vaultService.initVaultFolder(selected, 'open')
+        : await vaultService.initVaultFolder(selected, 'empty', createEmptyVault(selected));
+      replaceVault(next);
       open(null);
       notify(info.hasExistingVault ? '已切换并打开目标仓库' : '已在新目录初始化空白仓库');
     } catch (e) {
@@ -202,11 +217,15 @@ export function Settings() {
     }
   }
   async function manualScan() {
+    if (!canAcceptExternalReload()) {
+      notify('当前存在未保存或保存失败的改动，已跳过外部扫描以避免覆盖本地内容');
+      return;
+    }
     setScanning(true);
     try {
       const res = await vaultService.scanExternalChanges(vault);
-      if (res && res.changedFiles.length > 0) {
-        change(() => res.snapshot);
+      if (res && res.changedFiles.length > 0 && canAcceptExternalReload()) {
+        applyExternalSnapshot(res.snapshot);
         notify(`已检测到 ${res.changedFiles.length} 个本地外部修改并刷新`);
       } else {
         notify('本地文件与当前界面一致，无外部改动');
@@ -235,18 +254,25 @@ export function Settings() {
   async function reset() {
     if (
       !confirm(
-        '将清除本浏览器中的所有看板、攻略、文件与设置，并恢复演示数据。此操作无法撤销，确定重置？',
+        mock
+          ? '将清除本浏览器中的所有看板、攻略、文件与设置，并恢复演示数据。此操作无法撤销，确定重置？'
+          : '将覆盖当前本地仓库目录中的看板、攻略与配置，并恢复演示数据（为保护远端数据，重置后将自动暂停 WebDAV 同步）。此操作无法撤销，确定重置？',
       )
     )
       return;
     setResetting(true);
     try {
       const seed = await vaultService.resetToDemo();
-      change(() => seed);
+      replaceVault(seed);
       open(null);
-      notify('演示数据已恢复');
-    } catch {
-      notify('重置失败，请检查浏览器存储权限');
+      notify(mock ? '演示数据已恢复' : '演示数据已恢复（已暂停 WebDAV 同步以保护远端文件）');
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      notify(
+        mock
+          ? `重置失败，请检查浏览器存储权限（${detail}）`
+          : `重置失败，请检查本地仓库目录权限（${detail}）`,
+      );
       setResetting(false);
     }
   }
@@ -302,10 +328,12 @@ export function Settings() {
                 <b>本地明文仓库路径</b>
                 <small className="truncate">{vault.vaultRootPath}</small>
               </div>
-              <button type="button" className="btn" onClick={switchFolder}>
-                <FolderOpen size={15} />
-                切换目录
-              </button>
+              {platform !== 'android' && (
+                <button type="button" className="btn" onClick={switchFolder}>
+                  <FolderOpen size={15} />
+                  切换目录
+                </button>
+              )}
               <button type="button" className="btn" disabled={scanning} onClick={manualScan}>
                 <RefreshCw size={15} className={scanning ? 'spin' : ''} />
                 重新扫描本地变动
@@ -452,7 +480,7 @@ export function Settings() {
 }
 
 export function Conflicts() {
-  const { vault, change, open, notify } = useVault();
+  const { vault, applyExternalSnapshot, open, notify } = useVault();
   const conflicts = vault.syncStatus.conflicts;
   const [id, setId] = useState(conflicts[0]?.id);
   const [busy, setBusy] = useState(false);
@@ -467,11 +495,12 @@ export function Conflicts() {
     setBusy(true);
     try {
       const next = await vaultService.resolveConflict(vault, c.id, strategy);
-      change(() => next);
+      applyExternalSnapshot(next);
       if (!next.syncStatus.conflicts.length) open(null);
       notify(next.syncStatus.message);
-    } catch {
-      notify('无法处理冲突，请重试');
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      notify(detail ? `处理冲突失败：${detail}` : '无法处理冲突，请重试');
     } finally {
       setBusy(false);
     }

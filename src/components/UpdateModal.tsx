@@ -15,10 +15,12 @@ import {
   installDesktopUpdate,
   openUpdateDownloadUrl,
 } from '@/lib/updater';
+import { vaultService } from '@/services/mockVaultService';
 import { Modal, useVault } from './shared';
 
 export function UpdateModal() {
-  const { availableUpdate, setAvailableUpdate, open, notify } = useVault();
+  const { availableUpdate, setAvailableUpdate, open, notify, ensurePersistedBeforeUpdate } =
+    useVault();
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<{
@@ -64,6 +66,13 @@ export function UpdateModal() {
     setInstalling(true);
     setProgress({ downloaded: 0, phase: 'downloading' });
     try {
+      const saved = await ensurePersistedBeforeUpdate();
+      if (!saved) {
+        setErrorMessage('存在尚未成功保存的本地改动，请先解决顶部保存错误后再安装更新。');
+        setInstalling(false);
+        return;
+      }
+      await vaultService.flushPendingWork?.();
       await installDesktopUpdate(availableUpdate, (info) => setProgress(info));
     } catch (e) {
       setErrorMessage(e instanceof Error ? e.message : String(e));
@@ -79,6 +88,7 @@ export function UpdateModal() {
   return (
     <Modal
       title="软件更新"
+      dismissible={!installing}
       footer={
         <>
           <button className="btn" disabled={checking || installing} onClick={recheck}>

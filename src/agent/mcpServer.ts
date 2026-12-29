@@ -36,7 +36,7 @@ function getCore(vaultPath?: string): VaultAgentCore {
 
 const server = new McpServer({
   name: 'bentovault',
-  version: '0.1.0',
+  version: '0.1.1',
 });
 
 server.tool(

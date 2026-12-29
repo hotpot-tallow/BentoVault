@@ -10,6 +10,7 @@ import {
   sortVaultFiles,
 } from '@/lib/fileUtils';
 import { createId } from '@/lib/utils';
+import { vaultService } from '@/services/mockVaultService';
 import type { FileVaultBentoCard, VaultFileItem } from '@/types/vault';
 import type { Page } from '@/lib/vaultContext';
 import { accentStyle, Empty, IconButton, now, useVault } from './shared';
@@ -23,7 +24,7 @@ function readDataUrl(file: Blob): Promise<string> {
   });
 }
 
-async function ingest(file: File, folder: string, threshold: number): Promise<VaultFileItem> {
+async function ingest(file: File, folder: string): Promise<VaultFileItem> {
   const category = classifyFileByExtension(file.name);
   const item: VaultFileItem = {
     id: createId('file'),
@@ -39,7 +40,8 @@ async function ingest(file: File, folder: string, threshold: number): Promise<Va
     pinnedOffline: false,
     pinnedTop: false,
     openCount: 0,
-    syncState: file.size > threshold * 1024 * 1024 ? 'remote-only' : 'synced',
+    // Locally imported files always exist on disk; threshold only governs lazy downloads on other devices.
+    syncState: 'synced',
   };
   if (isEditableTextCategory(category)) item.textContent = await file.text();
   else if (['word', 'excel', 'binary'].includes(category))
@@ -49,10 +51,37 @@ async function ingest(file: File, folder: string, threshold: number): Promise<Va
 }
 
 export function useUpload(card?: FileVaultBentoCard) {
-  const { vault, change, notify } = useVault();
+  const { change, notify, platform } = useVault();
   const picker = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
+  async function importNative() {
+    if (!card || busy || !vaultService.importLocalFiles) return;
+    setBusy(true);
+    try {
+      const existingNames = card.data.files.map((f) => f.name);
+      const batch = await vaultService.importLocalFiles(card.data.folderPath, existingNames);
+      if (!batch) return;
+      if (batch.length) {
+        change((s) => ({
+          ...s,
+          cards: s.cards.map((c) =>
+            c.id === card.id && c.type === 'fileVault'
+              ? { ...c, updatedAt: now(), data: { ...c.data, files: [...batch, ...c.data.files] } }
+              : c,
+          ),
+        }));
+        notify(`已归档 ${batch.length} 个文件`);
+      } else {
+        notify('所选文件均已存在于当前文件库（已跳过同名文件）');
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      notify(detail ? `归档文件失败：${detail}` : '归档文件失败，请检查文件权限或磁盘空间');
+    } finally {
+      setBusy(false);
+    }
+  }
   async function importFiles(list: FileList | null) {
     if (!card || !list?.length || busy) return;
     const files = Array.from(list);
@@ -62,7 +91,7 @@ export function useUpload(card?: FileVaultBentoCard) {
       const names = new Set(card.data.files.map((f) => f.name.toLowerCase()));
       for (const f of files) {
         if (names.has(f.name.toLowerCase())) continue;
-        batch.push(await ingest(f, card.data.folderPath, vault.webdav.largeFileThresholdMb));
+        batch.push(await ingest(f, card.data.folderPath));
         names.add(f.name.toLowerCase());
       }
       if (batch.length)
@@ -82,14 +111,21 @@ export function useUpload(card?: FileVaultBentoCard) {
             ? '，跳过 ' + (files.length - batch.length) + ' 个同名文件'
             : ''),
       );
-    } catch {
-      notify('读取文件失败，请检查文件或浏览器可用空间');
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '';
+      notify(detail ? `读取文件失败：${detail}` : '读取文件失败，请检查文件权限或磁盘空间');
     } finally {
       setBusy(false);
     }
   }
   return {
-    pick: () => picker.current?.click(),
+    pick: () => {
+      if (vaultService.importLocalFiles && platform !== 'android') {
+        void importNative();
+      } else {
+        picker.current?.click();
+      }
+    },
     input: card && (
       <input
         hidden

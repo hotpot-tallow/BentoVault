@@ -270,6 +270,7 @@ export interface SearchFilters {
 export interface BootstrapState {
   needsFolderSelection: boolean;
   vaultRootPath: string | null;
+  defaultVaultPath?: string | null;
   deviceName: string;
   platform: string;
   webdav: WebDavConfig;
@@ -328,6 +329,9 @@ export interface VaultService {
   triggerSync(snapshot: VaultSnapshot): Promise<SyncStatus>;
   syncAndReload(snapshot: VaultSnapshot): Promise<SyncRunResult>;
   downloadRemoteFile(file: VaultFileItem): Promise<VaultFileItem>;
+  importLocalFiles?(folderPath: string, existingNames: string[]): Promise<VaultFileItem[] | null>;
+  copyVaultFiles?(copies: Array<[string, string]>): Promise<void>;
+  flushPendingWork?(): Promise<void>;
   openWithSystemApp(file: VaultFileItem): Promise<{ supported: boolean; message: string }>;
   resolveConflict(
     snapshot: VaultSnapshot,

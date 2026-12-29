@@ -151,4 +151,73 @@ describe('VaultAgentCore (MCP + CLI shared engine)', () => {
     expect(() => normalizeRelPath('../outside.md')).toThrow();
     expect(() => normalizeRelPath('guides/../../secret.txt')).toThrow();
   });
+
+  it('handles Rust-serialized null fields without corrupting binary attachments and updates overwritten imports', () => {
+    const dir = createTempVaultDir();
+
+    // Simulate a Rust-written board JSON containing explicit `null` optional fields and a real binary file on disk
+    const binRel = 'files/core-params/calibration.bin';
+    const binPath = path.join(dir, binRel);
+    const binPayload = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02]);
+    fs.writeFileSync(binPath, binPayload);
+
+    const boardPath = path.join(dir, 'boards', 'board-overview.json');
+    const boardJson = JSON.parse(fs.readFileSync(boardPath, 'utf8'));
+    const fvCard = boardJson.cards.find((c: { id: string }) => c.id === 'card-overview-files');
+    fvCard.data.files.push({
+      id: 'file-rust-bin',
+      name: 'calibration.bin',
+      relativePath: binRel,
+      extension: 'bin',
+      category: 'binary',
+      mimeType: 'application/octet-stream',
+      sizeBytes: binPayload.length,
+      note: 'Rust saved binary',
+      tags: ['固件'],
+      updatedAt: new Date().toISOString(),
+      syncState: 'synced',
+      pinnedOffline: true,
+      pinnedTop: false,
+      openCount: 1,
+      lastOpenedAt: null,
+      textContent: null,
+      previewDataUrl: null,
+      binaryBase64: null,
+    });
+    fs.writeFileSync(boardPath, JSON.stringify(boardJson, null, 2), 'utf8');
+
+    const core = new VaultAgentCore(dir);
+    // Triggering a save via upsertGuide must NOT crash on `null` textContent or touch calibration.bin
+    core.upsertGuide({
+      cardId: 'card-overview-guide',
+      title: '二进制兼容验证',
+      markdown: '# OK',
+    });
+    expect(fs.readFileSync(binPath)).toEqual(binPayload);
+
+    // Overwriting an existing same-name text file via importLocalFile must persist the NEW content
+    const newYamlSrc = path.join(dir, 'incoming-nas.yaml');
+    fs.writeFileSync(newYamlSrc, 'services:\n  updated: true\n', 'utf8');
+    const reimported = core.importLocalFile({
+      cardId: 'card-overview-files',
+      sourcePath: newYamlSrc,
+      targetName: 'compose-home-nas.yaml',
+    });
+    expect(reimported.action).toBe('updated');
+    expect(
+      fs.readFileSync(path.join(dir, 'files/core-params/compose-home-nas.yaml'), 'utf8'),
+    ).toBe('services:\n  updated: true\n');
+  });
+
+  it('aborts strictly when a registered cheatsheet JSON is corrupt instead of overwriting with empty rows (P0-E)', () => {
+    const dir = createTempVaultDir();
+    const tblPath = path.join(dir, 'tables', 'homelab-services.json');
+    const brokenRaw = '{"viewMode": "table", "columns": [';
+    fs.writeFileSync(tblPath, brokenRaw, 'utf8');
+
+    const core = new VaultAgentCore(dir);
+    expect(() => core.createBoard({ name: '不应该成功写入' })).toThrow(/速查表文件 JSON 损坏/);
+    // The original partially-written cheatsheet file on disk must remain untouched!
+    expect(fs.readFileSync(tblPath, 'utf8')).toBe(brokenRaw);
+  });
 });

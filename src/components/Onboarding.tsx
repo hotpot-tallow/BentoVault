@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   CloudDownload,
@@ -26,6 +26,7 @@ export function Onboarding({
   bootstrap: BootstrapState;
   onReady: (snapshot: VaultSnapshot) => void;
 }) {
+  const isAndroid = bootstrap.platform === 'android';
   const [folder, setFolder] = useState<FolderInspection | null>(null);
   const [mode, setMode] = useState<'empty' | 'demo' | 'pull-webdav'>('empty');
   const [webdav, setWebdav] = useState<WebDavConfig>(() => ({
@@ -37,6 +38,22 @@ export function Onboarding({
   const [testResult, setTestResult] = useState<WebDavTestResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!isAndroid || !bootstrap.defaultVaultPath) return;
+    let active = true;
+    void vaultService
+      .inspectVaultFolder(bootstrap.defaultVaultPath)
+      .then((info) => {
+        if (active) setFolder(info);
+      })
+      .catch((e) => {
+        if (active) setError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAndroid, bootstrap.defaultVaultPath]);
 
   async function pickFolder() {
     setError('');
@@ -122,8 +139,17 @@ export function Onboarding({
         </div>
 
         <p className="onboarding-desc">
-          请先指定一个本地文件夹作为你的明文仓库根目录。所有攻略（<code>.md</code>）、速查表（
-          <code>.json</code>）与参数/归档文件都会以原始文件名保存在该目录中，随时可用外部软件直接打开。
+          {isAndroid ? (
+            <>
+              Android 端将使用应用专属持久化目录保存明文仓库（<code>.md</code> / <code>.json</code>{' '}
+              与原始归档文件），可直接选择新建仓库、载入演示模板或连接 WebDAV 与桌面端三端同步。
+            </>
+          ) : (
+            <>
+              请先指定一个本地文件夹作为你的明文仓库根目录。所有攻略（<code>.md</code>）、速查表（
+              <code>.json</code>）与参数/归档文件都会以原始文件名保存在该目录中，随时可用外部软件直接打开。
+            </>
+          )}
         </p>
 
         <section className="panel stack">
@@ -131,13 +157,19 @@ export function Onboarding({
             <div className="min-w-0" style={{ flex: 1 }}>
               <b>本地明文仓库目录</b>
               <small className="truncate">
-                {folder ? folder.path : '尚未选择目录（首次启动需手动指定）'}
+                {folder
+                  ? folder.path
+                  : isAndroid
+                    ? '正在准备 Android 应用持久化目录…'
+                    : '尚未选择目录（首次启动需手动指定）'}
               </small>
             </div>
-            <button className="btn primary" disabled={busy} onClick={pickFolder}>
-              <FolderOpen size={16} />
-              {folder ? '更换目录' : '选择本地文件夹'}
-            </button>
+            {!isAndroid && (
+              <button className="btn primary" disabled={busy} onClick={pickFolder}>
+                <FolderOpen size={16} />
+                {folder ? '更换目录' : '选择本地文件夹'}
+              </button>
+            )}
           </div>
 
           {folder && folder.hasExistingVault && (

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,7 +37,7 @@ pub struct GuideItem {
     #[serde(default)]
     pub markdown: String,
     pub updated_at: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_files: Option<Vec<LinkedFileRef>>,
 }
 
@@ -46,7 +46,7 @@ pub struct GuideItem {
 pub struct GuideCardData {
     #[serde(default)]
     pub guides: Vec<GuideItem>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_guide_id: Option<String>,
 }
 
@@ -66,10 +66,10 @@ pub struct CheatsheetColumn {
 pub struct CheatsheetRow {
     pub id: String,
     #[serde(default)]
-    pub cells: HashMap<String, String>,
-    #[serde(default)]
+    pub cells: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
 }
 
@@ -102,17 +102,17 @@ pub struct VaultFileItem {
     pub sync_state: String,
     #[serde(default)]
     pub pinned_offline: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_top: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_count: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_opened_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_data_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_base64: Option<String>,
 }
 
@@ -120,7 +120,7 @@ pub struct VaultFileItem {
 #[serde(rename_all = "camelCase")]
 pub struct FileVaultCardData {
     pub folder_path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_mode: Option<String>,
     #[serde(default)]
     pub files: Vec<VaultFileItem>,
@@ -310,6 +310,8 @@ pub struct SyncConflictItem {
     pub remote_device: String,
     pub local_updated_at: String,
     pub remote_updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_etag: Option<String>,
     pub local_preview: String,
     pub remote_preview: String,
     pub conflict_copy_path: String,
@@ -363,6 +365,9 @@ pub struct DeviceConfig {
     pub device_name: String,
     #[serde(default)]
     pub webdav: WebDavConfig,
+    /// Per-vault WebDAV isolation keyed by normalized local vault root path.
+    #[serde(default)]
+    pub vault_webdav_configs: BTreeMap<String, WebDavConfig>,
 }
 
 impl Default for DeviceConfig {
@@ -376,6 +381,7 @@ impl Default for DeviceConfig {
             vault_root_path: None,
             device_name: host,
             webdav: WebDavConfig::default(),
+            vault_webdav_configs: BTreeMap::new(),
         }
     }
 }
@@ -422,6 +428,8 @@ pub struct ManifestEntry {
 #[serde(rename_all = "camelCase")]
 pub struct SyncManifest {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_identity: Option<String>,
     #[serde(default)]
     pub last_synced_at: Option<String>,
     #[serde(default)]
@@ -435,6 +443,8 @@ pub struct SyncManifest {
 pub struct BootstrapState {
     pub needs_folder_selection: bool,
     pub vault_root_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_vault_path: Option<String>,
     pub device_name: String,
     pub platform: String,
     pub webdav: WebDavConfig,

@@ -668,15 +668,6 @@
 .modal {
   container-type: inline-size;
 }
-.phone-editor .modal {
-  width: 382px;
-  border-radius: 22px;
-  top: 150px;
-  bottom: 10px;
-}
-.phone-editor .modal-inner {
-  max-height: min(788px, calc(100dvh - 224px));
-}
 @media (max-width: 767px) {
   .modal,
   .modal.wide {
@@ -776,7 +767,7 @@
 }
 
 /* ==================== Full Software-Window Workspace ==================== */
-body:has(.workspace-overlay:not(.in-phone)) {
+body:has(.workspace-overlay) {
   overflow: hidden;
 }
 .workspace-overlay {
@@ -787,13 +778,6 @@ body:has(.workspace-overlay:not(.in-phone)) {
   flex-direction: column;
   background: var(--canvas);
   animation: enter 0.14s ease-out;
-}
-.workspace-overlay.in-phone {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
-  border-radius: inherit;
-  overflow: hidden;
 }
 .workspace-overlay.windowed {
   background: #171c3847;

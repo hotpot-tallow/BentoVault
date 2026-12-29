@@ -12,6 +12,11 @@ export type Page =
 interface Workspace {
   vault: VaultSnapshot;
   change: (edit: (current: VaultSnapshot) => VaultSnapshot) => void;
+  applyExternalSnapshot: (next: VaultSnapshot) => void;
+  replaceVault: (next: VaultSnapshot) => void;
+  canAcceptExternalReload: () => boolean;
+  ensurePersistedBeforeUpdate: () => Promise<boolean>;
+  platform: string;
   save: (card: BentoCard) => void;
   open: (page: Page | null) => void;
   recordFileAccess: (cardId: string, fileId: string) => void;

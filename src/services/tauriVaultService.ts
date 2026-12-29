@@ -22,10 +22,27 @@ import type {
  */
 export class TauriVaultService implements VaultService {
   public readonly mode = 'tauri-native' as const;
-  private pendingSave: Promise<void> = Promise.resolve();
+  private ioQueue: Promise<void> = Promise.resolve();
+  private cachedPlatform: string | null = null;
+
+  private isAndroid(): boolean {
+    if (this.cachedPlatform) return this.cachedPlatform === 'android';
+    return typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.ioQueue.then(task, task);
+    this.ioQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   public async getBootstrapState(): Promise<BootstrapState> {
-    return invoke<BootstrapState>('get_bootstrap_state');
+    const state = await invoke<BootstrapState>('get_bootstrap_state');
+    this.cachedPlatform = state.platform;
+    return state;
   }
 
   public async pickVaultFolder(): Promise<string | null> {
@@ -50,37 +67,30 @@ export class TauriVaultService implements VaultService {
     seedSnapshot?: VaultSnapshot,
     webdav?: WebDavConfig,
   ): Promise<VaultSnapshot> {
-    return invoke<VaultSnapshot>('init_vault_folder', {
-      folderPath,
-      mode,
-      seedSnapshot: seedSnapshot ?? null,
-      webdavConfig: webdav ?? null,
-    });
+    return this.enqueue(() =>
+      invoke<VaultSnapshot>('init_vault_folder', {
+        folderPath,
+        mode,
+        seedSnapshot: seedSnapshot ?? null,
+        webdavConfig: webdav ?? null,
+      }),
+    );
   }
 
   public async loadSnapshot(): Promise<VaultSnapshot> {
-    return invoke<VaultSnapshot>('load_vault_snapshot');
+    return this.enqueue(() => invoke<VaultSnapshot>('load_vault_snapshot'));
   }
 
   public async saveSnapshot(snapshot: VaultSnapshot): Promise<void> {
-    const next = this.pendingSave.then(() =>
-      invoke<void>('save_vault_snapshot', { snapshot }),
-    );
-    this.pendingSave = next.catch(() => {});
-    return next;
+    return this.enqueue(() => invoke<void>('save_vault_snapshot', { snapshot }));
   }
 
   public async resetToDemo(): Promise<VaultSnapshot> {
-    const state = await this.getBootstrapState();
-    if (!state.vaultRootPath) {
-      throw new Error('尚未选择本地仓库目录');
-    }
-    const seed = createSeedVault();
-    seed.vaultRootPath = state.vaultRootPath;
-    seed.webdav = state.webdav;
-    seed.syncStatus.conflicts = [];
-    await this.saveSnapshot(seed);
-    return this.loadSnapshot();
+    return this.enqueue(async () => {
+      const seed = createSeedVault();
+      seed.syncStatus.conflicts = [];
+      return invoke<VaultSnapshot>('reset_vault_to_demo_native', { seedSnapshot: seed });
+    });
   }
 
   public async testWebDavConnection(webdav: WebDavConfig): Promise<WebDavTestResult> {
@@ -88,7 +98,9 @@ export class TauriVaultService implements VaultService {
   }
 
   public async scanExternalChanges(current: VaultSnapshot): Promise<ExternalScanResult | null> {
-    return invoke<ExternalScanResult>('scan_external_changes', { currentSnapshot: current });
+    return this.enqueue(() =>
+      invoke<ExternalScanResult>('scan_external_changes', { currentSnapshot: current }),
+    );
   }
 
   public async triggerSync(snapshot: VaultSnapshot): Promise<SyncStatus> {
@@ -97,12 +109,44 @@ export class TauriVaultService implements VaultService {
   }
 
   public async syncAndReload(snapshot: VaultSnapshot): Promise<SyncRunResult> {
-    await this.pendingSave;
-    return invoke<SyncRunResult>('trigger_webdav_sync', { snapshot });
+    return this.enqueue(() => invoke<SyncRunResult>('trigger_webdav_sync', { snapshot }));
   }
 
   public async downloadRemoteFile(file: VaultFileItem): Promise<VaultFileItem> {
-    return invoke<VaultFileItem>('download_remote_file_cmd', { file });
+    return this.enqueue(() => invoke<VaultFileItem>('download_remote_file_cmd', { file }));
+  }
+
+  public async importLocalFiles(
+    folderPath: string,
+    existingNames: string[],
+  ): Promise<VaultFileItem[] | null> {
+    // On Android, tauri-plugin-dialog returns content:// URIs which cannot be passed to std::fs::copy;
+    // return null-like fallback signal by letting Files.tsx use WebView's native document input instead.
+    if (this.isAndroid()) return null;
+    const selected = await openDialog({
+      directory: false,
+      multiple: true,
+      title: '选择要归档到参数文件库的本地文件',
+    });
+    if (!selected) return null;
+    const sourcePaths = Array.isArray(selected) ? selected : [selected];
+    if (!sourcePaths.length) return null;
+    return this.enqueue(() =>
+      invoke<VaultFileItem[]>('import_vault_files_native', {
+        folderPath,
+        sourcePaths,
+        existingNames,
+      }),
+    );
+  }
+
+  public async copyVaultFiles(copies: Array<[string, string]>): Promise<void> {
+    if (!copies.length) return;
+    return this.enqueue(() => invoke<void>('copy_vault_files_native', { copies }));
+  }
+
+  public async flushPendingWork(): Promise<void> {
+    await this.ioQueue;
   }
 
   public async openWithSystemApp(
@@ -119,10 +163,12 @@ export class TauriVaultService implements VaultService {
     conflictId: string,
     strategy: 'keep-local' | 'keep-remote' | 'keep-both',
   ): Promise<VaultSnapshot> {
-    return invoke<VaultSnapshot>('resolve_sync_conflict_cmd', {
-      snapshot,
-      conflictId,
-      strategy,
-    });
+    return this.enqueue(() =>
+      invoke<VaultSnapshot>('resolve_sync_conflict_cmd', {
+        snapshot,
+        conflictId,
+        strategy,
+      }),
+    );
   }
 }

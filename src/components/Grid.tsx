@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { cn, createId } from '@/lib/utils';
 import { byOrder, byPosition, clamp, nextLayout, placeDesktop, placeMobile, sizes } from '@/lib/layout';
+import { vaultService } from '@/services/mockVaultService';
 import type { BentoCard, DesktopGridRect, MobileGridItem } from '@/types/vault';
 import { accentStyle, Empty, Filter, Icon, IconButton, now, Popover, useVault } from './shared';
 import { FileList, useUpload } from './Files';
@@ -22,8 +23,9 @@ import { SheetGlance } from './Sheet';
 import { ShortcutGlance } from './Shortcuts';
 import { MobileSize } from './Organize';
 
-function duplicate(source: BentoCard) {
+function duplicate(source: BentoCard): { card: BentoCard; fileCopies: Array<[string, string]> } {
   const card = structuredClone(source);
+  const fileCopies: Array<[string, string]> = [];
   card.id = createId('card');
   card.createdAt = card.updatedAt = now();
   card.title += ' · 副本';
@@ -31,8 +33,13 @@ function duplicate(source: BentoCard) {
     case 'fileVault':
       card.data.folderPath = 'files/' + card.id;
       card.data.files.forEach((f) => {
+        const oldPath = f.relativePath;
+        const newPath = card.data.folderPath + '/' + f.name;
         f.id = createId('file');
-        f.relativePath = card.data.folderPath + '/' + f.name;
+        f.relativePath = newPath;
+        if (f.syncState !== 'remote-only') {
+          fileCopies.push([oldPath, newPath]);
+        }
       });
       break;
     case 'guide':
@@ -47,7 +54,7 @@ function duplicate(source: BentoCard) {
       card.data.tablePath = 'tables/' + card.id + '.json';
       break;
   }
-  return card;
+  return { card, fileCopies };
 }
 
 type Resize = (props: Partial<DesktopGridRect & MobileGridItem>) => void;
@@ -72,12 +79,30 @@ function SizeControls({ card, resize }: { card: BentoCard; resize: Resize }) {
 
 function CardMenu({ card, resize }: { card: BentoCard; resize: Resize }) {
   const { vault, open, change, notify } = useVault();
-  function relocate(boardId: string, copy: boolean) {
+  async function relocate(boardId: string, copy: boolean) {
+    if (
+      copy &&
+      card.type === 'fileVault' &&
+      card.data.files.some((f) => f.syncState === 'remote-only')
+    ) {
+      notify('该模块包含尚未下载的云端大文件，请先下载缓存后再复制模块');
+      return;
+    }
+    const dup = copy ? duplicate(card) : null;
+    if (dup && dup.fileCopies.length > 0 && vaultService.copyVaultFiles) {
+      try {
+        await vaultService.copyVaultFiles(dup.fileCopies);
+      } catch (e) {
+        const detail = e instanceof Error ? e.message : String(e);
+        notify(`复制模块附件失败：${detail}`);
+        return;
+      }
+    }
     change((s) => {
       const list = s.cards.filter((c) => c.boardId === boardId);
       const layout = nextLayout(list, card.desktopLayout.w, card.desktopLayout.h);
       const next = {
-        ...(copy ? duplicate(card) : card),
+        ...(dup ? dup.card : card),
         boardId,
         updatedAt: now(),
         desktopLayout: layout.desktopLayout,
@@ -391,16 +416,14 @@ export function Grid({ edit }: { edit: boolean }) {
     const r = card.desktopLayout;
     let result = ordered;
     let moved = false;
-    const scroller = area.closest('.phone-scroll');
-    const scroll = scroller ?? document.scrollingElement!;
-    const bounds = scroller?.getBoundingClientRect();
+    const scroll = document.scrollingElement!;
     anchor.setPointerCapture(e.pointerId);
     function move(ev: PointerEvent) {
       if (ev.pointerId !== e.pointerId) return;
       if (!moved && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 4) return;
       moved = true;
-      if (ev.clientY > (bounds?.bottom ?? window.innerHeight) - 36) scroll.scrollTop += 12;
-      if (ev.clientY < (bounds?.top ?? 0) + 36) scroll.scrollTop -= 12;
+      if (ev.clientY > window.innerHeight - 36) scroll.scrollTop += 12;
+      if (ev.clientY < 36) scroll.scrollTop -= 12;
       const current = area.getBoundingClientRect();
       const dx = ev.clientX - e.clientX;
       const dy = ev.clientY - e.clientY + initial.top - current.top;

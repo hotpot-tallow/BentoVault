@@ -243,6 +243,7 @@ function Viewer({
   from?: Page | null;
 }) {
   const { vault, save, open, notify, recordFileAccess } = useVault();
+  const [baseline, setBaseline] = useState(file);
   const [draft, setDraft] = useState(file);
   const [table, setTable] = useState(file.category === 'csv');
   const [busy, setBusy] = useState(false);
@@ -250,21 +251,49 @@ function Viewer({
   // Sync frequency counters from vault state without resetting unsaved edits
   const openCount = file.openCount ?? 0;
 
+  // Compare user draft strictly against opening/saved `baseline`, NEVER against newly arriving external `file`
   const dirty =
-    draft.textContent !== file.textContent ||
-    draft.note !== file.note ||
-    draft.pinnedOffline !== file.pinnedOffline ||
-    !!draft.pinnedTop !== !!file.pinnedTop ||
-    draft.tags.join(',') !== file.tags.join(',');
+    draft.textContent !== baseline.textContent ||
+    draft.note !== baseline.note ||
+    draft.pinnedOffline !== baseline.pinnedOffline ||
+    !!draft.pinnedTop !== !!baseline.pinnedTop ||
+    draft.tags.join(',') !== baseline.tags.join(',');
+
+  // Follow external disk / sync refreshes cleanly when user has no unsaved local edits
+  useEffect(() => {
+    const incomingChanged =
+      file.textContent !== baseline.textContent ||
+      file.note !== baseline.note ||
+      file.sizeBytes !== baseline.sizeBytes ||
+      file.syncState !== baseline.syncState ||
+      file.pinnedOffline !== baseline.pinnedOffline ||
+      !!file.pinnedTop !== !!baseline.pinnedTop ||
+      file.tags.join(',') !== baseline.tags.join(',');
+    if (!incomingChanged) return;
+    if (!dirty) {
+      setBaseline(file);
+      setDraft(file);
+    } else if (file.textContent !== baseline.textContent) {
+      notify('检测到该文件在磁盘上已被外部更新，请先保存或返回后重新打开');
+    }
+  }, [
+    dirty,
+    baseline,
+    file,
+    notify,
+  ]);
 
   const remote = file.syncState === 'remote-only';
   const editable = isEditableTextCategory(file.category);
+  const textLoaded = typeof draft.textContent === 'string';
   const canParse =
     file.category === 'csv' ||
     (file.category === 'config' && !['jsonc', 'toml'].includes(file.extension));
-  const text = draft.textContent ?? '';
+  const text = textLoaded ? (draft.textContent as string) : '';
   const hasData =
-    draft.previewDataUrl || draft.binaryBase64 !== undefined || draft.textContent !== undefined;
+    Boolean(draft.previewDataUrl) ||
+    typeof draft.binaryBase64 === 'string' ||
+    typeof draft.textContent === 'string';
 
   const backrefs = useMemo(
     () => findGuidesLinkingFile(vault, card.id, file.id),
@@ -305,11 +334,12 @@ function Viewer({
         ),
       },
     });
+    setBaseline(next);
     setDraft(next);
   }
 
   function submit() {
-    const changed = draft.textContent !== file.textContent;
+    const changed = textLoaded && draft.textContent !== baseline.textContent;
     commit({
       ...draft,
       updatedAt: now(),
@@ -324,8 +354,9 @@ function Viewer({
       const result = await vaultService.downloadRemoteFile(draft);
       commit({ ...result, pinnedOffline: pin || draft.pinnedOffline });
       notify(pin ? '已固定离线常驻' : '已缓存至本地');
-    } catch {
-      notify('下载失败，请稍后重试');
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      notify(detail ? `下载失败：${detail}` : '下载失败，请稍后重试');
     } finally {
       setBusy(false);
     }
@@ -345,8 +376,9 @@ function Viewer({
     try {
       recordFileAccess(card.id, file.id);
       notify((await vaultService.openWithSystemApp(file)).message);
-    } catch {
-      notify('无法打开本机软件');
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      notify(detail ? `无法打开本机软件：${detail}` : '无法打开本机软件');
     }
   }
 
@@ -468,6 +500,18 @@ function Viewer({
                   按需从 WebDAV 下载缓存
                 </button>
               )}
+            </div>
+          ) : editable && !textLoaded ? (
+            <div className="panel empty">
+              <Code2 size={32} />
+              <b>大文本文件已保护（{formatBytes(file.sizeBytes)}）</b>
+              <span>
+                该文件超过 5 MB 内联编辑上限，为防止意外截断覆盖，已禁用内联编辑。请直接用本机软件查看或编辑，保存后应用会自动同步变动。
+              </span>
+              <button className="btn primary" onClick={system}>
+                <ExternalLink size={16} />
+                用本机软件打开
+              </button>
             </div>
           ) : editable ? (
             <div className="viewer-code-stack">

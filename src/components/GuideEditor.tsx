@@ -391,11 +391,29 @@ export default function GuideEditor({
   );
   const [source, setSource] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [syncVersion, setSyncVersion] = useState(0);
   const [pickerMode, setPickerMode] = useState<'manage' | 'insert' | null>(null);
   const editorRef = useRef<Editor | null>(null);
   const sourceRef = useRef<HTMLTextAreaElement>(null);
 
-  const existing = guides.some((g) => g.id === guide.id);
+  const diskGuide = guides.find((g) => g.id === guide.id);
+  const existing = Boolean(diskGuide);
+  const lastDiskSigRef = useRef(
+    diskGuide ? `${diskGuide.updatedAt}\0${diskGuide.title}\0${diskGuide.markdown}` : '',
+  );
+
+  useEffect(() => {
+    if (!diskGuide) return;
+    const sig = `${diskGuide.updatedAt}\0${diskGuide.title}\0${diskGuide.markdown}`;
+    if (sig === lastDiskSigRef.current) return;
+    lastDiskSigRef.current = sig;
+    if (!dirty) {
+      setGuide(diskGuide);
+      setSyncVersion((v) => v + 1);
+    } else if (diskGuide.markdown !== guide.markdown) {
+      notify('检测到该笔记在磁盘上已被外部更新，请先保存或返回后重新打开');
+    }
+  }, [diskGuide, dirty, guide.markdown, notify]);
 
   const fileCatalogMap = useMemo(() => {
     const map = new Map<string, VaultFileCatalogEntry>();
@@ -429,6 +447,7 @@ export default function GuideEditor({
       },
     });
     setGuide(next);
+    lastDiskSigRef.current = `${next.updatedAt}\0${next.title}\0${next.markdown}`;
     setDirty(false);
     if (showToast) notify('攻略已保存');
     return next;
@@ -662,7 +681,7 @@ export default function GuideEditor({
             </div>
           ) : (
             <RichEditor
-              key={guide.id}
+              key={`${guide.id}:${syncVersion}`}
               value={guide.markdown}
               update={(markdown) => patch({ markdown })}
               onOpenLinkedFile={jumpToLinkedFile}
