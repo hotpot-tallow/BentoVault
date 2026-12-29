@@ -1,0 +1,47 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BentoVault",
+  "version": "0.1.0",
+  "identifier": "app.bentovault.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "BentoVault · 模块化笔记与参数工作台",
+        "width": 1320,
+        "height": 840,
+        "minWidth": 360,
+        "minHeight": 520,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIwNjVDNTBDREFBOUE1M0QKUldROXBhbmFETVZsc0VsQmxrZDFzbjZXZjUzYzl0SWFUcmFTTmM0MFByRmRrME9JUFJlQ0hVUGoK",
+      "endpoints": [
+        "https://github.com/hotpot-tallow/BentoVault/releases/latest/download/latest.json"
+      ]
+    }
+  }
+}

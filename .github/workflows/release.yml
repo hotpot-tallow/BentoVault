@@ -1,0 +1,240 @@
+name: Release BentoVault (Windows / Linux / Android + Auto-Updater)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空则自动读取 package.json 版本，如 v0.1.0）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci
+      - run: npm test
+      - name: Build & sign Windows installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build
+      - name: Stage Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts/windows | Out-Null
+          Get-ChildItem -Path src-tauri/target/release/bundle/nsis -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.exe','.sig' } | Copy-Item -Destination release-artifacts/windows/
+          Get-ChildItem -Path src-tauri/target/release/bundle/msi -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.msi','.sig' } | Copy-Item -Destination release-artifacts/windows/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bentovault-windows
+          path: release-artifacts/windows/*
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Install Linux Tauri v2 system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - run: npm test
+      - name: Build & sign Linux AppImage / deb
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build
+      - name: Stage Linux artifacts
+        run: |
+          mkdir -p release-artifacts/linux
+          cp src-tauri/target/release/bundle/appimage/*.AppImage release-artifacts/linux/ 2>/dev/null || true
+          cp src-tauri/target/release/bundle/appimage/*.AppImage.sig release-artifacts/linux/ 2>/dev/null || true
+          cp src-tauri/target/release/bundle/deb/*.deb release-artifacts/linux/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bentovault-linux
+          path: release-artifacts/linux/*
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install Android NDK & Build-Tools
+        run: |
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npx tauri android init --ci
+      - run: npx tauri android build --apk --target aarch64
+      - name: Sign & stage Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p release-artifacts/android
+          VERSION=$(node -p "require('./package.json').version")
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          OUT_APK="release-artifacts/android/BentoVault_${VERSION}_android-arm64.apk"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/aligned.apk
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.jks
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks /tmp/release.jks \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "pass:${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
+              --out "$OUT_APK" \
+              /tmp/aligned.apk
+            rm -f /tmp/release.jks /tmp/aligned.apk
+            echo "Signed release APK with fixed keystore."
+          else
+            # Generate an ephemeral installable signing key so the first APK installs cleanly on Android devices
+            keytool -genkeypair -v -keystore /tmp/ci-temp.jks -storepass bentovault -keypass bentovault \
+              -alias bentovault -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=BentoVault, OU=App, O=BentoVault, L=Local, S=Local, C=CN"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks /tmp/ci-temp.jks \
+              --ks-pass pass:bentovault \
+              --ks-key-alias bentovault \
+              --key-pass pass:bentovault \
+              --out "$OUT_APK" \
+              /tmp/aligned.apk
+            rm -f /tmp/ci-temp.jks /tmp/aligned.apk
+            echo "Signed APK with ephemeral CI key (add ANDROID_KEYSTORE_* secrets for seamless in-place upgrades)."
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bentovault-android
+          path: release-artifacts/android/*.apk
+
+  publish-release:
+    needs: [build-windows, build-linux, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+      - name: Generate unified latest.json (Desktop Tauri Updater + Android APK)
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const pkgVersion = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          const tag = (process.env.INPUT_TAG || (process.env.REF_NAME.startsWith('v') ? process.env.REF_NAME : `v${pkgVersion}`)).trim();
+          const version = tag.replace(/^v/i, '');
+          const repo = process.env.GITHUB_REPOSITORY;
+          const baseDownload = `https://github.com/${repo}/releases/download/${tag}`;
+
+          fs.mkdirSync('release-upload', { recursive: true });
+          const allFiles = [];
+          for (const folder of ['bentovault-windows', 'bentovault-linux', 'bentovault-android']) {
+            const dir = path.join('dist-artifacts', folder);
+            if (!fs.existsSync(dir)) continue;
+            for (const f of fs.readdirSync(dir)) {
+              const src = path.join(dir, f);
+              const dst = path.join('release-upload', f);
+              fs.copyFileSync(src, dst);
+              allFiles.push(f);
+            }
+          }
+
+          const findFile = (re) => allFiles.find((f) => re.test(f));
+          const readSig = (file) => {
+            if (!file) return null;
+            const sigPath = path.join('release-upload', `${file}.sig`);
+            return fs.existsSync(sigPath) ? fs.readFileSync(sigPath, 'utf8').trim() : null;
+          };
+
+          const winExe = findFile(/-setup\.exe$/i);
+          const linuxAppImage = findFile(/\.AppImage$/i);
+          const androidApk = findFile(/\.apk$/i);
+
+          const platforms = {};
+          const winSig = readSig(winExe);
+          if (winExe && winSig) {
+            platforms['windows-x86_64'] = {
+              url: `${baseDownload}/${encodeURIComponent(winExe)}`,
+              signature: winSig,
+            };
+          }
+          const linuxSig = readSig(linuxAppImage);
+          if (linuxAppImage && linuxSig) {
+            platforms['linux-x86_64'] = {
+              url: `${baseDownload}/${encodeURIComponent(linuxAppImage)}`,
+              signature: linuxSig,
+            };
+          }
+
+          const latest = {
+            version,
+            notes: `BentoVault v${version} 自动构建发布（Windows / Linux / Android）。`,
+            pub_date: new Date().toISOString(),
+            release_url: `https://github.com/${repo}/releases/tag/${tag}`,
+            ...(androidApk
+              ? { android: { url: `${baseDownload}/${encodeURIComponent(androidApk)}` } }
+              : {}),
+            platforms,
+          };
+
+          fs.writeFileSync('release-upload/latest.json', JSON.stringify(latest, null, 2) + '\n', 'utf8');
+          fs.writeFileSync('release-tag.txt', tag, 'utf8');
+          console.log('Generated latest.json:\n', JSON.stringify(latest, null, 2));
+          EOF
+      - name: Publish GitHub Release with all assets & latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=$(cat release-tag.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-upload/* --clobber
+          else
+            gh release create "$TAG" release-upload/* \
+              --title "BentoVault $TAG" \
+              --generate-notes
+          fi

@@ -1,0 +1,16 @@
+node_modules
+dist
+dist-ssr
+dist-agent
+*.local
+.DS_Store
+src-tauri/target
+src-tauri/gen
+*.key
+*.jks
+*.keystore
+*.pem
+
+*.tsbuildinfo
+.playwright-cli/
+output/playwright/
