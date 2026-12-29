@@ -114,6 +114,8 @@ pub struct VaultFileItem {
     pub preview_data_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_source_relative_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

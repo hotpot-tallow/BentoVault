@@ -3,9 +3,10 @@ use crate::models::{
     VaultFileItem, VaultSnapshot, WebDavConfig, WebDavTestResult,
 };
 use crate::storage::{
-    atomic_write, build_sync_status, classify_file_by_ext, conflicts_dir, ensure_vault_dirs,
-    file_mtime_ms, list_syncable_local_files, load_manifest, load_vault_from_disk,
-    normalize_rel_path, now_iso, safe_join, save_manifest, save_vault_to_disk, sha256_bytes,
+    acquire_vault_writer, atomic_write, build_sync_status, classify_file_by_ext, commit_staged_vault_pull, conflicts_dir,
+    ensure_vault_dirs, file_mtime_ms, list_syncable_local_files, load_manifest,
+    load_vault_from_disk, load_vault_from_disk_readonly, normalize_rel_path, now_iso, safe_join,
+    save_manifest, save_vault_to_disk, sha256_bytes, verify_vault_completeness_on_disk, write_new_file,
 };
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use quick_xml::events::Event;
@@ -165,51 +166,140 @@ fn local_name(bytes: &[u8]) -> String {
     }
 }
 
-fn decoded_path_from_href(href: &str) -> String {
+fn decoded_path_from_href(href: &str) -> Result<String, String> {
     let path_part = if let Ok(parsed) = Url::parse(href.trim()) {
         parsed.path().to_string()
     } else {
         href.trim().split('?').next().unwrap_or("").to_string()
     };
-    percent_decode_str(&path_part)
-        .decode_utf8_lossy()
-        .into_owned()
+    if !path_part.starts_with('/') {
+        return Err(format!("无法确认 WebDAV 条目路径 {}", href));
+    }
+    let raw = path_part.as_bytes();
+    for (i, byte) in raw.iter().enumerate() {
+        if *byte == b'%' && !(raw.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+            && raw.get(i + 2).is_some_and(u8::is_ascii_hexdigit)) {
+            return Err(format!("无效的 WebDAV 路径编码 {}", href));
+        }
+    }
+    percent_decode_str(&path_part).decode_utf8()
+        .map(|s| s.into_owned())
+        .map_err(|_| format!("WebDAV 目录路径编码无效 {}", href))
+}
+
+fn status_code(line: &str) -> Result<u16, String> {
+    let mut parts = line.split_whitespace();
+    if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/2.0" | "HTTP/3" | "HTTP/3.0")) {
+        return Err(format!("无效 WebDAV 状态 {}", line));
+    }
+    parts.next().filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())).and_then(|s| s.parse().ok()).ok_or_else(|| format!("无效 WebDAV 状态 {}", line))
+}
+
+#[derive(Debug, Clone)]
+pub struct PropfindParseResult {
+    pub entries: Vec<RemoteEntry>,
+    /// True ONLY when every response (including the queried directory's self-entry) carried an
+    /// explicit 2xx status. When false, callers MUST treat the listing as incomplete and disable
+    /// deletion propagation and manifest pruning (P0-E).
+    pub verified_complete: bool,
 }
 
 /// Namespace-agnostic WebDAV PROPFIND XML response parser.
-/// Handles Alist, OpenList, Nextcloud, Synology, Apache, and Nginx XML variations.
-pub fn parse_propfind_xml(xml: &str, base_url_path_decoded: &str) -> Result<Vec<RemoteEntry>, String> {
+/// Strictly requires a `<multistatus>` document, rejects bare `<response>` blocks without any
+/// `<propstat>` or `<status>`, rejects non-2xx response-level or error propstat statuses
+/// (e.g. HTTP 207 carrying 403/500), and marks `verified_complete = false` if any response lacked
+/// an explicit 2xx status so ambiguous listings can NEVER trigger deletion propagation.
+pub fn parse_propfind_xml(
+    xml: &str,
+    base_url_path_decoded: &str,
+    expected_dir_rel: &str,
+) -> Result<PropfindParseResult, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
     let base_norm = base_url_path_decoded.trim_matches('/');
+    let expected_norm = expected_dir_rel.trim_matches('/');
     let mut buf = Vec::new();
     let mut entries = Vec::new();
 
+    let mut elements = Vec::<String>::new();
+    let mut saw_multistatus = false;
+    let mut closed_multistatus = false;
+    let mut seen_paths = HashSet::new();
+    let mut href_count = 0usize;
+    let mut saw_self_entry = false;
+    let mut saw_child_under_expected = false;
+    let mut all_responses_verified_ok = true;
+    let mut self_entry_verified_ok = false;
+    let mut response_count = 0usize;
     let mut in_response = false;
+    let mut in_propstat = false;
     let mut in_resourcetype = false;
     let mut current_tag = String::new();
 
     let mut href = String::new();
+    let mut resp_status = String::new();
+    let mut propstat_status = String::new();
+    let mut propstat_count = 0usize;
+    let mut propstat_status_count = 0usize;
+    let mut propstat_ok_count = 0usize;
     let mut is_dir = false;
     let mut etag: Option<String> = None;
     let mut size: u64 = 0;
     let mut last_modified: Option<String> = None;
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(Event::CData(e)) => {
+                let decoded = e.decode().map_err(|e| format!("WebDAV CDATA 编码无效: {}", e))?;
+                Ok(Event::Text(quick_xml::events::BytesText::new(&decoded).into_owned()))
+            }
+            other => other,
+        };
+        match event {
             Ok(Event::Start(e)) => {
                 let name = local_name(e.name().as_ref());
-                if name == "response" {
+                let parent = elements.last().map(String::as_str);
+                if (parent.is_none() && name != "multistatus")
+                    || (name == "multistatus" && parent.is_some())
+                    || (name == "response" && parent != Some("multistatus"))
+                    || (matches!(name.as_str(), "propstat" | "href") && parent != Some("response"))
+                    || (name == "status" && !matches!(parent, Some("response" | "propstat")))
+                    || matches!(parent, Some("href" | "status"))
+                    || (name == "status" && if in_propstat { !propstat_status.is_empty() } else { !resp_status.is_empty() }) {
+                    return Err("WebDAV 目录响应元素嵌套或状态无效".into());
+                }
+                elements.push(name.clone());
+                if name == "multistatus" {
+                    if saw_multistatus { return Err("WebDAV 目录响应存在重复根元素".into()); }
+                    saw_multistatus = true;
+                } else if name == "response" {
+                    if !saw_multistatus || closed_multistatus || in_response {
+                        return Err("WebDAV 目录响应结构无效".into());
+                    }
+                    href_count = 0;
+                    response_count += 1;
                     in_response = true;
+                    in_propstat = false;
                     in_resourcetype = false;
                     href.clear();
+                    resp_status.clear();
+                    propstat_status.clear();
+                    propstat_count = 0;
+                    propstat_status_count = 0;
+                    propstat_ok_count = 0;
                     is_dir = false;
                     etag = None;
                     size = 0;
                     last_modified = None;
                 } else if in_response {
-                    if name == "resourcetype" {
+                    if name == "href" {
+                        href_count += 1;
+                    } else if name == "propstat" {
+                        in_propstat = true;
+                        propstat_count += 1;
+                        propstat_status.clear();
+                    } else if name == "resourcetype" {
                         in_resourcetype = true;
                     } else if in_resourcetype && name == "collection" {
                         is_dir = true;
@@ -219,7 +309,10 @@ pub fn parse_propfind_xml(xml: &str, base_url_path_decoded: &str) -> Result<Vec<
             }
             Ok(Event::Empty(e)) => {
                 let name = local_name(e.name().as_ref());
-                if in_response && in_resourcetype && name == "collection" {
+                if elements.is_empty() || matches!(elements.last().map(String::as_str), Some("href" | "status"))
+                    || matches!(name.as_str(), "response" | "multistatus" | "href" | "propstat" | "status") {
+                    return Err(format!("WebDAV 目录响应缺少 {} 内容", name));
+                } else if in_response && in_resourcetype && name == "collection" {
                     is_dir = true;
                 }
             }
@@ -227,9 +320,11 @@ pub fn parse_propfind_xml(xml: &str, base_url_path_decoded: &str) -> Result<Vec<
                 if !in_response {
                     continue;
                 }
-                let text = e.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                let text = e.unescape().map_err(|e| format!("无法解码 WebDAV 响应: {}", e))?;
                 match current_tag.as_str() {
                     "href" => href.push_str(&text),
+                    "status" if !in_propstat => resp_status.push_str(&text),
+                    "status" if in_propstat => propstat_status.push_str(&text),
                     "getetag" => {
                         if let Some(clean) = normalize_etag_token(&text) {
                             etag = Some(clean);
@@ -251,31 +346,97 @@ pub fn parse_propfind_xml(xml: &str, base_url_path_decoded: &str) -> Result<Vec<
             }
             Ok(Event::End(e)) => {
                 let name = local_name(e.name().as_ref());
-                if name == "resourcetype" {
+                elements.pop();
+                if name == "multistatus" {
+                    closed_multistatus = true;
+                } else if name == "resourcetype" {
                     in_resourcetype = false;
+                } else if name == "propstat" {
+                    in_propstat = false;
+                    let ps = propstat_status.trim();
+                    if !ps.is_empty() {
+                        propstat_status_count += 1;
+                        let code = status_code(ps)?;
+                        if (200..300).contains(&code) {
+                            propstat_ok_count += 1;
+                        } else if code != 404 {
+                            return Err(format!(
+                                "WebDAV 属性响应包含错误状态（{}）: {}",
+                                href, ps
+                            ));
+                        }
+                    }
+                    propstat_status.clear();
                 } else if name == "response" && in_response {
                     in_response = false;
-                    if !href.is_empty() {
-                        let decoded = decoded_path_from_href(&href);
+                    let st_trimmed = resp_status.trim();
+                    if !st_trimmed.is_empty() && !(200..300).contains(&status_code(st_trimmed)?) {
+                        return Err(format!(
+                            "WebDAV 目录响应包含错误状态（{}）: {}",
+                            href, st_trimmed
+                        ));
+                    }
+                    if propstat_count == 0 && st_trimmed.is_empty() {
+                        return Err(format!(
+                            "WebDAV 目录响应缺少有效状态与属性（{}），已中止以防误判为空目录",
+                            href
+                        ));
+                    }
+                    if propstat_status_count > 0 && propstat_ok_count == 0 {
+                        return Err(format!(
+                            "WebDAV 目录条目缺少成功的属性响应（{}）",
+                            href
+                        ));
+                    }
+                    let response_verified_ok =
+                        (!st_trimmed.is_empty() || propstat_ok_count > 0) && propstat_status_count == propstat_count;
+                    if !response_verified_ok {
+                        all_responses_verified_ok = false;
+                    }
+                    if href_count != 1 || href.trim().is_empty() {
+                        return Err("WebDAV 条目缺少唯一有效路径，已停止同步".into());
+                    }
+                    {
+                        let decoded = decoded_path_from_href(&href)?;
                         let trimmed = decoded.trim_matches('/');
-                        let rel = if base_norm.is_empty() {
-                            trimmed.to_string()
+                        let matched_rel: Option<String> = if base_norm.is_empty() {
+                            Some(trimmed.to_string())
                         } else if trimmed == base_norm {
-                            String::new()
-                        } else if let Some(rest) = trimmed.strip_prefix(&format!("{}/", base_norm)) {
-                            rest.to_string()
+                            Some(String::new())
                         } else {
-                            // Server may return a path without leading mount prefix in edge cases
-                            String::new()
+                            trimmed
+                                .strip_prefix(&format!("{}/", base_norm))
+                                .map(|rest| rest.to_string())
                         };
-                        if !rel.is_empty() {
-                            entries.push(RemoteEntry {
-                                relative_path: rel,
-                                is_dir: is_dir || href.trim_end().ends_with('/'),
-                                etag: etag.clone(),
-                                size,
-                                last_modified: last_modified.clone(),
-                            });
+                        {
+                            let rel = matched_rel.ok_or_else(|| format!("WebDAV 返回了仓库外的条目 {}", href))?;
+                            if !seen_paths.insert(rel.clone()) ||
+                                (!rel.is_empty() && normalize_rel_path(&rel)? != rel) ||
+                                (!expected_norm.is_empty() && rel != expected_norm &&
+                                 !rel.starts_with(&format!("{}/", expected_norm))) {
+                                return Err(format!("WebDAV 返回了重复或不匹配的路径 {}", href));
+                            }
+                            if rel == expected_norm {
+                                saw_self_entry = true;
+                                if response_verified_ok {
+                                    self_entry_verified_ok = true;
+                                }
+                            } else if expected_norm.is_empty() {
+                                if !rel.is_empty() {
+                                    saw_child_under_expected = true;
+                                }
+                            } else if rel.starts_with(&format!("{}/", expected_norm)) {
+                                saw_child_under_expected = true;
+                            }
+                            if !rel.is_empty() {
+                                entries.push(RemoteEntry {
+                                    relative_path: rel,
+                                    is_dir: is_dir || href.trim_end().ends_with('/'),
+                                    etag: etag.clone(),
+                                    size,
+                                    last_modified: last_modified.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -288,7 +449,18 @@ pub fn parse_propfind_xml(xml: &str, base_url_path_decoded: &str) -> Result<Vec<
         buf.clear();
     }
 
-    Ok(entries)
+    if !saw_multistatus || !closed_multistatus || in_response || in_propstat || response_count == 0 || (!saw_self_entry && !saw_child_under_expected) {
+        return Err(format!(
+            "WebDAV 服务器未返回针对目录「{}」的有效 207 Multi-Status 列举结果",
+            if expected_norm.is_empty() { "/" } else { expected_norm }
+        ));
+    }
+
+    let verified_complete = all_responses_verified_ok && self_entry_verified_ok;
+    Ok(PropfindParseResult {
+        entries,
+        verified_complete,
+    })
 }
 
 async fn propfind_depth_one(
@@ -296,7 +468,8 @@ async fn propfind_depth_one(
     cfg: &WebDavConfig,
     dir_url: &Url,
     base_path_decoded: &str,
-) -> Result<(StatusCode, Vec<RemoteEntry>), String> {
+    expected_dir_rel: &str,
+) -> Result<(StatusCode, Vec<RemoteEntry>, bool), String> {
     let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
     let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
@@ -318,14 +491,17 @@ async fn propfind_depth_one(
 
     let status = resp.status();
     if status == StatusCode::NOT_FOUND {
-        return Ok((status, Vec::new()));
+        return Ok((status, Vec::new(), false));
     }
-    if !(status.is_success() || status == StatusCode::MULTI_STATUS) {
-        return Err(friendly_http_status(status));
+    if status != StatusCode::MULTI_STATUS {
+        return Err(format!(
+            "WebDAV PROPFIND 期望 207 Multi-Status，实际返回 {}（请检查反代或网关是否拦截了 WebDAV 请求）",
+            status
+        ));
     }
     let xml = resp.text().await.map_err(|e| e.to_string())?;
-    let entries = parse_propfind_xml(&xml, base_path_decoded)?;
-    Ok((status, entries))
+    let parsed = parse_propfind_xml(&xml, base_path_decoded, expected_dir_rel)?;
+    Ok((status, parsed.entries, parsed.verified_complete))
 }
 
 fn friendly_net_error(err: reqwest::Error) -> String {
@@ -444,7 +620,8 @@ pub async fn list_remote_files_recursive(
         } else {
             join_remote_url(base, &dir_rel, true)?
         };
-        let (status, entries) = propfind_depth_one(client, cfg, &dir_url, &base_path_decoded).await?;
+        let (status, entries, verified_complete) =
+            propfind_depth_one(client, cfg, &dir_url, &base_path_decoded, &dir_rel).await?;
         if status == StatusCode::NOT_FOUND {
             if dir_rel.is_empty() {
                 root_existed = false;
@@ -453,6 +630,10 @@ pub async fn list_remote_files_recursive(
                 incomplete_listing = true;
             }
             continue;
+        }
+        if !verified_complete {
+            // Directory response lacked explicit 2xx status -> keep files safe, disable deletion propagation
+            incomplete_listing = true;
         }
         for entry in entries {
             let rel = entry.relative_path.trim_matches('/').to_string();
@@ -507,8 +688,8 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> WebDavTestResult {
     };
     let base_path_decoded = percent_decode_str(base.path()).decode_utf8_lossy().into_owned();
 
-    match propfind_depth_one(&client, cfg, &base, &base_path_decoded).await {
-        Ok((StatusCode::NOT_FOUND, _)) => {
+    match propfind_depth_one(&client, cfg, &base, &base_path_decoded, "").await {
+        Ok((StatusCode::NOT_FOUND, _, _)) => {
             // Remote vault subfolder doesn't exist yet; verify root endpoint credentials
             let endpoint = match Url::parse(cfg.endpoint_url.trim()) {
                 Ok(u) => u,
@@ -524,8 +705,8 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> WebDavTestResult {
             let ep_decoded = percent_decode_str(endpoint.path())
                 .decode_utf8_lossy()
                 .into_owned();
-            match propfind_depth_one(&client, cfg, &endpoint, &ep_decoded).await {
-                Ok((st, _)) if st.is_success() || st == StatusCode::MULTI_STATUS => {
+            match propfind_depth_one(&client, cfg, &endpoint, &ep_decoded, "").await {
+                Ok((st, _, _)) if st.is_success() || st == StatusCode::MULTI_STATUS => {
                     WebDavTestResult {
                         ok: true,
                         status_code: Some(st.as_u16()),
@@ -534,7 +715,7 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> WebDavTestResult {
                         remote_has_vault: false,
                     }
                 }
-                Ok((st, _)) => WebDavTestResult {
+                Ok((st, _, _)) => WebDavTestResult {
                     ok: false,
                     status_code: Some(st.as_u16()),
                     message: friendly_http_status(st),
@@ -548,7 +729,7 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> WebDavTestResult {
                 },
             }
         }
-        Ok((st, entries)) => {
+        Ok((st, entries, _)) => {
             let has_vault = entries.iter().any(|e| e.relative_path == "vault.json");
             WebDavTestResult {
                 ok: true,
@@ -571,9 +752,9 @@ pub async fn test_webdav_connection(cfg: &WebDavConfig) -> WebDavTestResult {
 }
 
 enum PutCondition<'a> {
-    Unconditional,
     IfNoneMatchStar,
     IfMatch(&'a str),
+    IfUnmodifiedSince(&'a str),
 }
 
 enum PutOutcome {
@@ -584,6 +765,18 @@ enum PutOutcome {
 enum DeleteOutcome {
     Deleted,
     PreconditionFailed,
+}
+
+fn protected_replace<'a>(etag: Option<&'a str>, modified: Option<&'a str>) -> Result<PutCondition<'a>, String> {
+    if let Some(tag) = etag.filter(|t| strong_if_match_header(t).is_some()) {
+        return Ok(PutCondition::IfMatch(tag));
+    }
+    if let Some(date) = modified.map(str::trim).filter(|s| {
+        s.ends_with(" GMT") && chrono::DateTime::parse_from_rfc2822(s).is_ok()
+    }) {
+        return Ok(PutCondition::IfUnmodifiedSince(date));
+    }
+    Err("服务器未提供强 ETag 或有效 Last-Modified，已拒绝无条件覆盖。请保留副本或改用支持条件写入的服务。".into())
 }
 
 async fn upload_bytes(
@@ -603,14 +796,15 @@ async fn upload_bytes(
     let url = join_remote_url(base, rel_path, false)?;
     let mut req = apply_auth(client.put(url), cfg).body(bytes.to_vec());
     match cond {
-        PutCondition::Unconditional => {}
         PutCondition::IfNoneMatchStar => {
             req = req.header("If-None-Match", "*");
         }
         PutCondition::IfMatch(etag) => {
-            if let Some(hdr) = strong_if_match_header(etag) {
-                req = req.header("If-Match", hdr);
-            }
+            let hdr = strong_if_match_header(etag).ok_or("缺少强 ETag，已拒绝无条件覆盖")?;
+            req = req.header("If-Match", hdr);
+        }
+        PutCondition::IfUnmodifiedSince(http_date) => {
+            req = req.header("If-Unmodified-Since", http_date);
         }
     }
     let resp = req.send().await.map_err(friendly_net_error)?;
@@ -639,8 +833,8 @@ async fn download_bytes(
         .send()
         .await
         .map_err(friendly_net_error)?;
-    if !resp.status().is_success() {
-        return Err(friendly_http_status(resp.status()));
+    if resp.status() != StatusCode::OK {
+        return Err(format!("WebDAV 未返回完整文件，已取消下载（{}）", resp.status()));
     }
     let etag = resp
         .headers()
@@ -660,9 +854,8 @@ async fn delete_remote(
 ) -> Result<DeleteOutcome, String> {
     let url = join_remote_url(base, rel_path, false)?;
     let mut req = apply_auth(client.delete(url), cfg);
-    if let Some(hdr) = expected_etag.and_then(strong_if_match_header) {
-        req = req.header("If-Match", hdr);
-    }
+    let hdr = expected_etag.and_then(strong_if_match_header).ok_or("缺少强 ETag，已拒绝无条件删除")?;
+    req = req.header("If-Match", hdr);
     let resp = req.send().await.map_err(friendly_net_error)?;
     if resp.status() == StatusCode::PRECONDITION_FAILED {
         return Ok(DeleteOutcome::PreconditionFailed);
@@ -774,6 +967,13 @@ fn is_remote_changed(remote: &RemoteEntry, entry: &ManifestEntry) -> bool {
     true
 }
 
+// Bind the UI choice to both versions that were actually shown. A newer
+// conflict for the same path must not reuse a stale dialog or its cache file.
+fn conflict_version_id(rel: &str, local: &[u8], remote: &[u8]) -> String {
+    let versions = format!("{}:{}:{}", rel, sha256_bytes(local), sha256_bytes(remote));
+    format!("conflict-{}", &sha256_bytes(versions.as_bytes())[..32])
+}
+
 fn record_conflict_entry(
     root: &Path,
     snapshot: &VaultSnapshot,
@@ -785,7 +985,7 @@ fn record_conflict_entry(
     remote_modified: Option<String>,
     remote_etag: Option<String>,
 ) -> Result<(), String> {
-    let conflict_id = format!("conflict-{}", &sha256_bytes(rel.as_bytes())[..12]);
+    let conflict_id = conflict_version_id(rel, local_bytes, rem_bytes);
     let conflict_blob = conflicts_dir(root).join(format!("{}.bin", conflict_id));
     atomic_write(&conflict_blob, rem_bytes)?;
 
@@ -910,9 +1110,10 @@ pub async fn pull_initial_vault_from_webdav(
                 downloaded_rels.push(rel.clone());
             }
         }
-        // Validate complete vault structure in staging BEFORE touching root
+        // Strictly validate complete vault structure AND referenced files in staging BEFORE touching root
         save_manifest(&staging, &manifest)?;
-        load_vault_from_disk(&staging, device_cfg)?;
+        verify_vault_completeness_on_disk(&staging)?;
+        load_vault_from_disk_readonly(&staging, device_cfg)?;
         Ok(())
     }
     .await;
@@ -922,22 +1123,11 @@ pub async fn pull_initial_vault_from_webdav(
         return Err(e);
     }
 
-    ensure_vault_dirs(root)?;
-    for rel in &downloaded_rels {
-        let stage_src = safe_join(&staging, rel)?;
-        let final_dst = safe_join(root, rel)?;
-        let bytes = fs::read(&stage_src)
-            .map_err(|e| format!("提交暂存拉取文件失败 ({}): {}", rel, e))?;
-        atomic_write(&final_dst, &bytes)?;
-        if let Ok(meta) = fs::metadata(&final_dst) {
-            if let Some(entry) = manifest.files.get_mut(rel) {
-                entry.mtime_ms = file_mtime_ms(&meta);
-            }
-        }
+    // Transactionally commit staged files + sync-manifest.json (exclusive create_new, vault.json written last, rollback on error)
+    if let Err(e) = commit_staged_vault_pull(&staging, root, &downloaded_rels, &mut manifest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
     }
-
-    manifest.last_synced_at = Some(now_iso());
-    save_manifest(root, &manifest)?;
     let _ = fs::remove_dir_all(&staging);
 
     let reloaded = load_vault_from_disk(root, device_cfg)?;
@@ -954,6 +1144,39 @@ pub async fn pull_initial_vault_from_webdav(
     })
 }
 
+/// Never hold the cross-process writer lock over a network round trip. Check the
+/// version that was read before GET, then commit under the same lock as the Agent.
+fn commit_download(root: &Path, dest: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> Result<(), String> {
+    let rel = dest.strip_prefix(root).map_err(|e| e.to_string())?;
+    validate_protocol_payload(rel, bytes)?;
+    let _writer = acquire_vault_writer(root)?;
+    if let Some(previous) = expected {
+        if fs::read(dest).map_err(|e| e.to_string())? != previous {
+            return Err(format!("下载期间本地文件已被修改，请重新同步 {}", dest.display()));
+        }
+        atomic_write(dest, bytes)
+    } else {
+        write_new_file(dest, bytes)
+    }
+}
+
+// Validate protocol JSON before replacing a working local copy. User files
+// under files/ may be arbitrary binary payloads, including broken JSON drafts.
+fn validate_protocol_payload(rel: &Path, bytes: &[u8]) -> Result<(), String> {
+    use crate::models::{BoardDiskFile, TableDiskFile, VaultMetaDisk};
+    let json = rel.extension().and_then(|ext| ext.to_str()) == Some("json");
+    let result = if rel == Path::new("vault.json") {
+        serde_json::from_slice::<VaultMetaDisk>(bytes).map(|_| ())
+    } else if json && rel.starts_with("boards") {
+        serde_json::from_slice::<BoardDiskFile>(bytes).map(|_| ())
+    } else if json && rel.starts_with("tables") {
+        serde_json::from_slice::<TableDiskFile>(bytes).map(|_| ())
+    } else {
+        return Ok(());
+    };
+    result.map_err(|e| format!("远端仓库文件损坏，已停止覆盖 {}: {}", rel.display(), e))
+}
+
 /// Executes 3-way incremental WebDAV synchronization using `.bentovault/sync-manifest.json`.
 pub async fn sync_vault_with_webdav(
     root: &Path,
@@ -966,7 +1189,7 @@ pub async fn sync_vault_with_webdav(
     let mut manifest = load_manifest(root);
     if !cfg.enabled || cfg.endpoint_url.trim().is_empty() {
         let status = build_sync_status(cfg, &manifest);
-        let reloaded = load_vault_from_disk(root, device_cfg).unwrap_or_else(|_| snapshot.clone());
+        let reloaded = load_vault_from_disk_readonly(root, device_cfg).unwrap_or_else(|_| snapshot.clone());
         return Ok(SyncRunResult {
             status,
             snapshot: reloaded,
@@ -1016,6 +1239,22 @@ pub async fn sync_vault_with_webdav(
             "检测到远端 WebDAV 目录为空或已被清空，但本地同步记录包含 {} 个文件。为防止因网盘/挂载异常误删本地仓库，已中止本次同步，请先检查远端服务。",
             manifest.files.len()
         ));
+    }
+
+    // A partial but well-formed PROPFIND can still omit existing objects.
+    // Confirm absence on the object URL before applying any deletions.
+    if allow_delete_propagation {
+        if manifest.files.contains_key("vault.json") && !remote_files.contains_key("vault.json") {
+            return Err("远端仓库缺少 vault.json，已暂停同步以保护本地数据".into());
+        }
+        for rel in manifest.files.keys().filter(|rel| !remote_files.contains_key(*rel)) {
+            let url = join_remote_url(&base, rel, false)?;
+            let response = apply_auth(client.get(url).header("Range", "bytes=0-0"), cfg)
+                .send().await.map_err(friendly_net_error)?;
+            if response.status() != StatusCode::NOT_FOUND {
+                return Err(format!("远端目录与文件状态不一致，已取消同步以防误删 {}", rel));
+            }
+        }
     }
 
     let mut dir_cache: HashSet<String> = HashSet::new();
@@ -1128,7 +1367,7 @@ pub async fn sync_vault_with_webdav(
                 } else {
                     let (bytes, etag) = download_bytes(&client, cfg, &base, &rel).await?;
                     let dest = safe_join(root, &rel)?;
-                    atomic_write(&dest, &bytes)?;
+                    commit_download(root, &dest, None, &bytes)?;
                     let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
                     manifest.files.insert(
                         rel,
@@ -1152,6 +1391,10 @@ pub async fn sync_vault_with_webdav(
                 let sha = sha256_bytes(&bytes);
                 if allow_delete_propagation && sha == entry.sha256 {
                     // Unmodified locally -> propagate remote deletion cleanly, checking remove result
+                    let _writer = acquire_vault_writer(root)?;
+                    if fs::read(path).map_err(|e| e.to_string())? != bytes {
+                        return Err(format!("删除前本地文件已变化，请重新同步 {}", rel));
+                    }
                     fs::remove_file(path)
                         .map_err(|e| format!("同步删除本地文件失败 ({}): {}", rel, e))?;
                     manifest.files.remove(&rel);
@@ -1213,7 +1456,7 @@ pub async fn sync_vault_with_webdav(
                     if pinned_offline.contains(&rel) {
                         let (bytes, etag) = download_bytes(&client, cfg, &base, &rel).await?;
                         let dest = safe_join(root, &rel)?;
-                        atomic_write(&dest, &bytes)?;
+                        commit_download(root, &dest, None, &bytes)?;
                         let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
                         manifest.files.insert(
                             rel,
@@ -1240,26 +1483,58 @@ pub async fn sync_vault_with_webdav(
                             },
                         );
                     }
-                } else if !is_remote_changed(rem, &entry) {
-                    // Unmodified remotely -> conditional DELETE with If-Match ETag
-                    match delete_remote(&client, cfg, &base, &rel, rem.etag.as_deref()).await? {
-                        DeleteOutcome::Deleted => {
-                            manifest.files.remove(&rel);
-                            deleted_remote += 1;
+                } else if allow_delete_propagation && !is_remote_changed(rem, &entry) {
+                    // Conservative policy (P1-4): NEVER issue an automatic unconditional DELETE when
+                    // the WebDAV server lacks a strong ETag (prevents race-window deletion of another
+                    // device's concurrent edit). Only propagate automatic deletion with strong If-Match!
+                    let strong_etag = rem
+                        .etag
+                        .as_deref()
+                        .and_then(|t| strong_if_match_header(t).map(|_| t));
+                    if let Some(tag) = strong_etag {
+                        match delete_remote(&client, cfg, &base, &rel, Some(tag)).await? {
+                            DeleteOutcome::Deleted => {
+                                manifest.files.remove(&rel);
+                                deleted_remote += 1;
+                            }
+                            DeleteOutcome::PreconditionFailed => {
+                                // Remote was modified after PROPFIND -> download newer remote copy instead of deleting!
+                                let (bytes, etag) =
+                                    download_bytes(&client, cfg, &base, &rel).await?;
+                                let dest = safe_join(root, &rel)?;
+                                commit_download(root, &dest, None, &bytes)?;
+                                let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
+                                manifest.files.insert(
+                                    rel,
+                                    ManifestEntry {
+                                        sha256: sha256_bytes(&bytes),
+                                        size: meta.len(),
+                                        mtime_ms: file_mtime_ms(&meta),
+                                        remote_etag: etag.or_else(|| rem.etag.clone()),
+                                        remote_modified: rem.last_modified.clone(),
+                                        synced_at: now_iso(),
+                                        remote_only: false,
+                                    },
+                                );
+                                downloaded += 1;
+                            }
                         }
-                        DeleteOutcome::PreconditionFailed => {
-                            // Remote was modified after PROPFIND -> download newer remote copy instead of deleting!
-                            let (bytes, etag) = download_bytes(&client, cfg, &base, &rel).await?;
+                    } else {
+                        // Server lacks strong ETag: refuse automatic unconditional remote DELETE;
+                        // check if remote diverged and pull if changed, otherwise leave remote intact.
+                        let (live_bytes, live_etag) =
+                            download_bytes(&client, cfg, &base, &rel).await?;
+                        if sha256_bytes(&live_bytes) != entry.sha256 {
                             let dest = safe_join(root, &rel)?;
-                            atomic_write(&dest, &bytes)?;
+                            commit_download(root, &dest, None, &live_bytes)?;
                             let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
                             manifest.files.insert(
                                 rel,
                                 ManifestEntry {
-                                    sha256: sha256_bytes(&bytes),
+                                    sha256: sha256_bytes(&live_bytes),
                                     size: meta.len(),
                                     mtime_ms: file_mtime_ms(&meta),
-                                    remote_etag: etag.or_else(|| rem.etag.clone()),
+                                    remote_etag: live_etag.or_else(|| rem.etag.clone()),
                                     remote_modified: rem.last_modified.clone(),
                                     synced_at: now_iso(),
                                     remote_only: false,
@@ -1269,10 +1544,10 @@ pub async fn sync_vault_with_webdav(
                         }
                     }
                 } else {
-                    // Remote was edited after our last sync -> download instead of deleting remote edits
+                    // Remote was edited after our last sync (or deletion propagation is disabled) -> download instead
                     let (bytes, etag) = download_bytes(&client, cfg, &base, &rel).await?;
                     let dest = safe_join(root, &rel)?;
-                    atomic_write(&dest, &bytes)?;
+                    commit_download(root, &dest, None, &bytes)?;
                     let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
                     manifest.files.insert(
                         rel,
@@ -1290,9 +1565,11 @@ pub async fn sync_vault_with_webdav(
                 }
             }
 
-            // Case 5: Missing on both sides -> prune stale manifest entry
+            // Case 5: Missing on both sides -> prune stale manifest entry ONLY when listing is complete
             (None, None, Some(_)) => {
-                manifest.files.remove(&rel);
+                if allow_delete_propagation {
+                    manifest.files.remove(&rel);
+                }
             }
 
             // Case 6: Exists on both sides
@@ -1309,10 +1586,48 @@ pub async fn sync_vault_with_webdav(
                     continue;
                 }
                 if local_changed && !remote_changed {
-                    let cond = match rem.etag.as_deref() {
-                        Some(t) => PutCondition::IfMatch(t),
-                        None => PutCondition::Unconditional,
-                    };
+                    let strong_etag = rem
+                        .etag
+                        .as_deref()
+                        .and_then(|t| strong_if_match_header(t).map(|_| t));
+                    // If server lacks a strong ETag (weak or missing), verify live remote SHA-256
+                    // matches our baseline before issuing a conditional PUT.
+                    if strong_etag.is_none() {
+                        if let Some(entry) = &prev_opt {
+                            let (live_rem, live_etag) =
+                                download_bytes(&client, cfg, &base, &rel).await?;
+                            let live_sha = sha256_bytes(&live_rem);
+                            if live_sha == local_sha {
+                                manifest.files.insert(
+                                    rel,
+                                    ManifestEntry {
+                                        sha256: local_sha,
+                                        size: *size,
+                                        mtime_ms: *mtime_ms,
+                                        remote_etag: live_etag.or_else(|| rem.etag.clone()),
+                                        remote_modified: rem.last_modified.clone(),
+                                        synced_at: now_iso(),
+                                        remote_only: false,
+                                    },
+                                );
+                                continue;
+                            } else if live_sha != entry.sha256 {
+                                record_conflict_entry(
+                                    root,
+                                    snapshot,
+                                    device_cfg,
+                                    &mut manifest,
+                                    &rel,
+                                    &bytes,
+                                    &live_rem,
+                                    rem.last_modified.clone(),
+                                    live_etag.or_else(|| rem.etag.clone()),
+                                )?;
+                                continue;
+                            }
+                        }
+                    }
+                    let cond = protected_replace(strong_etag, rem.last_modified.as_deref())?;
                     match upload_bytes(
                         &client,
                         cfg,
@@ -1374,7 +1689,7 @@ pub async fn sync_vault_with_webdav(
                 } else if !local_changed && remote_changed {
                     let (rem_bytes, etag) = download_bytes(&client, cfg, &base, &rel).await?;
                     let dest = safe_join(root, &rel)?;
-                    atomic_write(&dest, &rem_bytes)?;
+                    commit_download(root, &dest, Some(&bytes), &rem_bytes)?;
                     let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
                     manifest.files.insert(
                         rel,
@@ -1430,7 +1745,8 @@ pub async fn sync_vault_with_webdav(
     save_manifest(root, &manifest)?;
 
     let reloaded = if root.join("vault.json").is_file() {
-        load_vault_from_disk(root, device_cfg)?
+        // Read-only load: frontend explicitly acknowledges ONLY when it applies a pulled snapshot (P0-B)
+        load_vault_from_disk_readonly(root, device_cfg)?
     } else {
         snapshot.clone()
     };
@@ -1447,6 +1763,13 @@ pub async fn sync_vault_with_webdav(
     })
 }
 
+fn require_current_remote(cfg: &WebDavConfig, manifest: &crate::models::SyncManifest) -> Result<(), String> {
+    if manifest.remote_identity.as_deref() != Some(webdav_remote_identity(cfg).as_str()) {
+        return Err("WebDAV 目标已变化或缺少同步基线，请先执行完整同步".into());
+    }
+    Ok(())
+}
+
 /// On-demand download of a `remote-only` large file from WebDAV into `<VaultRoot>/<relativePath>`.
 pub async fn download_single_remote_file(
     root: &Path,
@@ -1455,16 +1778,22 @@ pub async fn download_single_remote_file(
 ) -> Result<VaultFileItem, String> {
     let _op_guard = lock_webdav_op().await;
     let cfg = &device_cfg.webdav;
+    if !cfg.enabled || cfg.endpoint_url.trim().is_empty() {
+        return Err("WebDAV 已暂停，请启用并完成同步后再下载".into());
+    }
+    let mut manifest = load_manifest(root);
+    require_current_remote(cfg, &manifest)?;
+    let rel = normalize_rel_path(&file.relative_path)?;
+    if !rel.starts_with("files/") || !manifest.files.get(&rel).is_some_and(|entry| entry.remote_only) {
+        return Err("文件没有当前服务器的云端索引，请重新同步".into());
+    }
     let client = build_http_client(cfg)?;
     let base = base_vault_url(cfg)?;
-    let rel = normalize_rel_path(&file.relative_path)?;
     let (bytes, etag) = download_bytes(&client, cfg, &base, &rel).await?;
     let dest = safe_join(root, &rel)?;
-    atomic_write(&dest, &bytes)?;
+    commit_download(root, &dest, None, &bytes)?;
 
     let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
-    let mut manifest = load_manifest(root);
-    manifest.remote_identity = Some(webdav_remote_identity(cfg));
     manifest.files.insert(
         rel,
         ManifestEntry {
@@ -1502,8 +1831,9 @@ pub async fn resolve_conflict_on_disk(
     let _op_guard = lock_webdav_op().await;
     let mut manifest = load_manifest(root);
     let Some(pos) = manifest.conflicts.iter().position(|c| c.id == conflict_id) else {
-        return Ok(snapshot.clone());
+        return Err("该冲突已更新或已处理，请刷新仓库".into());
     };
+    require_current_remote(&device_cfg.webdav, &manifest)?;
     let conflict = manifest.conflicts[pos].clone();
     let blob_path = conflicts_dir(root).join(format!("{}.bin", conflict.id));
     let remote_bytes = fs::read(&blob_path).ok();
@@ -1517,6 +1847,12 @@ pub async fn resolve_conflict_on_disk(
             let bytes = remote_bytes
                 .as_ref()
                 .ok_or_else(|| "远端冲突缓存文件已丢失，无法采纳远端版本".to_string())?;
+            validate_protocol_payload(Path::new(&rel), bytes)?;
+            let _writer = acquire_vault_writer(root)?;
+            let current = fs::read(&local_disk_path).map_err(|e| e.to_string())?;
+            if conflict_version_id(&rel, &current, bytes) != conflict.id {
+                return Err("本地文件或冲突副本已变化，请重新同步并核对后再采纳远端版本".into());
+            }
             atomic_write(&local_disk_path, bytes)?;
             let meta = fs::metadata(&local_disk_path)
                 .map_err(|e| format!("读取写入后的远端文件失败: {}", e))?;
@@ -1537,10 +1873,174 @@ pub async fn resolve_conflict_on_disk(
             let bytes = remote_bytes
                 .as_ref()
                 .ok_or_else(|| "远端冲突缓存文件已丢失，无法保留双方副本".to_string())?;
-            let copy_rel = normalize_rel_path(&conflict.conflict_copy_path)?;
-            let copy_disk = safe_join(root, &copy_rel)?;
-            atomic_write(&copy_disk, bytes)?;
+            let base_copy_rel = normalize_rel_path(&conflict.conflict_copy_path)?;
 
+            // Pick a non-colliding candidate relative path that does NOT already exist locally (P1-3)
+            let make_candidate_rel = |attempt: usize| -> String {
+                if attempt == 0 {
+                    return base_copy_rel.clone();
+                }
+                match base_copy_rel.rsplit_once('.') {
+                    Some((stem, ext)) if !ext.contains('/') => {
+                        format!("{}-{}.{}", stem, attempt, ext)
+                    }
+                    _ => format!("{}-{}", base_copy_rel, attempt),
+                }
+            };
+
+            let mut chosen_copy_rel: Option<String> = None;
+            let mut uploaded_copy_etag: Option<String> = None;
+
+            if device_cfg.webdav.enabled && !device_cfg.webdav.endpoint_url.trim().is_empty() {
+                // Fail before creating any remote copy when the original cannot be safely replaced.
+                protected_replace(conflict.remote_etag.as_deref(), Some(&conflict.remote_updated_at))?;
+                if !local_disk_path.is_file() {
+                    return Err(format!("本地原文件不存在，无法保留双方副本 ({})", rel));
+                }
+                let client = build_http_client(&device_cfg.webdav)?;
+                let base = base_vault_url(&device_cfg.webdav)?;
+                let mut cache = HashSet::new();
+
+                // 1. Upload conflict copy FIRST with If-None-Match: *, auto-disambiguating if
+                // either local disk or remote already has that copy path (P1-3).
+                let mut last_collision: Option<String> = None;
+                for attempt in 0..8 {
+                    let cand = make_candidate_rel(attempt);
+                    if safe_join(root, &cand)?.exists() {
+                        last_collision = Some(cand);
+                        continue;
+                    }
+                    match upload_bytes(
+                        &client,
+                        &device_cfg.webdav,
+                        &base,
+                        &cand,
+                        bytes,
+                        &mut cache,
+                        PutCondition::IfNoneMatchStar,
+                    )
+                    .await?
+                    {
+                        PutOutcome::Uploaded(copy_etag) => {
+                            chosen_copy_rel = Some(cand);
+                            uploaded_copy_etag = copy_etag;
+                            break;
+                        }
+                        PutOutcome::PreconditionFailed => {
+                            last_collision = Some(cand);
+                            continue;
+                        }
+                    }
+                }
+                let copy_rel = chosen_copy_rel.clone().ok_or_else(|| {
+                    format!(
+                        "远端或本地已存在多个同名冲突副本（最后尝试：{}），请手动整理后再重试",
+                        last_collision.unwrap_or_else(|| base_copy_rel.clone())
+                    )
+                })?;
+
+                // 2. Push original local file conditionally BEFORE writing local conflict copy or clearing conflict
+                if local_disk_path.is_file() {
+                    let local_bytes = fs::read(&local_disk_path)
+                        .map_err(|e| format!("读取本地冲突文件失败 ({}): {}", rel, e))?;
+                    let cond = match conflict.remote_etag.as_deref().and_then(|t| {
+                        strong_if_match_header(t).map(|_| t)
+                    }) {
+                        Some(strong_tag) => PutCondition::IfMatch(strong_tag),
+                        None => {
+                            let (live_rem, _) =
+                                download_bytes(&client, &device_cfg.webdav, &base, &rel).await?;
+                            if sha256_bytes(&live_rem) != sha256_bytes(bytes) {
+                                return Err(
+                                    "处理冲突期间远端文件再次被其他设备修改，请重新同步后再解决此冲突"
+                                        .to_string(),
+                                );
+                            }
+                            protected_replace(None, Some(&conflict.remote_updated_at))?
+                        }
+                    };
+                    match upload_bytes(
+                        &client,
+                        &device_cfg.webdav,
+                        &base,
+                        &rel,
+                        &local_bytes,
+                        &mut cache,
+                        cond,
+                    )
+                    .await?
+                    {
+                        PutOutcome::Uploaded(etag) => {
+                            let meta = fs::metadata(&local_disk_path)
+                                .map_err(|e| format!("读取本地文件元信息失败: {}", e))?;
+                            manifest.files.insert(
+                                rel.clone(),
+                                ManifestEntry {
+                                    sha256: sha256_bytes(&local_bytes),
+                                    size: meta.len(),
+                                    mtime_ms: file_mtime_ms(&meta),
+                                    remote_etag: etag,
+                                    remote_modified: None,
+                                    synced_at: now_iso(),
+                                    remote_only: false,
+                                },
+                            );
+                        }
+                        PutOutcome::PreconditionFailed => {
+                            return Err(
+                                "处理冲突期间远端文件再次被其他设备修改，请重新同步后再解决此冲突"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+
+                // 3. Exclusively create local copy file on disk (never clobbering any existing file!)
+                let copy_disk = safe_join(root, &copy_rel)?;
+                commit_download(root, &copy_disk, None, bytes)?;
+                if let Ok(meta) = fs::metadata(&copy_disk) {
+                    manifest.files.insert(
+                        copy_rel.clone(),
+                        ManifestEntry {
+                            sha256: sha256_bytes(bytes),
+                            size: meta.len(),
+                            mtime_ms: file_mtime_ms(&meta),
+                            remote_etag: uploaded_copy_etag,
+                            remote_modified: None,
+                            synced_at: now_iso(),
+                            remote_only: false,
+                        },
+                    );
+                }
+            } else {
+                // Offline resolution: pick first non-existing local path and write exclusively
+                for attempt in 0..8 {
+                    let cand = make_candidate_rel(attempt);
+                    if !safe_join(root, &cand)?.exists() {
+                        chosen_copy_rel = Some(cand);
+                        break;
+                    }
+                }
+                let copy_rel = chosen_copy_rel.clone().ok_or_else(|| {
+                    format!("本地已存在多个同名冲突副本（{}），请手动整理后再重试", base_copy_rel)
+                })?;
+                let copy_disk = safe_join(root, &copy_rel)?;
+                commit_download(root, &copy_disk, None, bytes)?;
+                manifest.files.insert(
+                    rel.clone(),
+                    ManifestEntry {
+                        sha256: sha256_bytes(bytes),
+                        size: bytes.len() as u64,
+                        mtime_ms: 0,
+                        remote_etag: conflict.remote_etag.clone(),
+                        remote_modified: Some(conflict.remote_updated_at.clone()),
+                        synced_at: now_iso(),
+                        remote_only: false,
+                    },
+                );
+            }
+
+            let copy_rel = chosen_copy_rel.unwrap();
             let mut registered_in_snapshot = false;
             if let Some(card_id) = &conflict.card_id {
                 for card in &mut next_snapshot.cards {
@@ -1601,107 +2101,13 @@ pub async fn resolve_conflict_on_disk(
                                 text_content,
                                 preview_data_url: None,
                                 binary_base64: None,
+                                conflict_source_relative_path: None,
                             });
                             registered_in_snapshot = true;
                         }
                         _ => {}
                     }
                 }
-            }
-
-            // Update sync baseline for BOTH original path and conflict copy so next sync on the
-            // same WebDAV server does NOT trigger a duplicate conflict.
-            if device_cfg.webdav.enabled && !device_cfg.webdav.endpoint_url.trim().is_empty() {
-                let client = build_http_client(&device_cfg.webdav)?;
-                let base = base_vault_url(&device_cfg.webdav)?;
-                let mut cache = HashSet::new();
-
-                // 1. Push original local file conditionally against conflict's remote_etag
-                if local_disk_path.is_file() {
-                    let local_bytes = fs::read(&local_disk_path)
-                        .map_err(|e| format!("读取本地冲突文件失败 ({}): {}", rel, e))?;
-                    let cond = match conflict.remote_etag.as_deref() {
-                        Some(t) => PutCondition::IfMatch(t),
-                        None => PutCondition::Unconditional,
-                    };
-                    match upload_bytes(
-                        &client,
-                        &device_cfg.webdav,
-                        &base,
-                        &rel,
-                        &local_bytes,
-                        &mut cache,
-                        cond,
-                    )
-                    .await?
-                    {
-                        PutOutcome::Uploaded(etag) => {
-                            let meta = fs::metadata(&local_disk_path)
-                                .map_err(|e| format!("读取本地文件元信息失败: {}", e))?;
-                            manifest.files.insert(
-                                rel.clone(),
-                                ManifestEntry {
-                                    sha256: sha256_bytes(&local_bytes),
-                                    size: meta.len(),
-                                    mtime_ms: file_mtime_ms(&meta),
-                                    remote_etag: etag,
-                                    remote_modified: None,
-                                    synced_at: now_iso(),
-                                    remote_only: false,
-                                },
-                            );
-                        }
-                        PutOutcome::PreconditionFailed => {
-                            return Err(
-                                "处理冲突期间远端文件再次被其他设备修改，请重新同步后再解决此冲突"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-
-                // 2. Upload newly created conflict copy cleanly
-                if let PutOutcome::Uploaded(copy_etag) = upload_bytes(
-                    &client,
-                    &device_cfg.webdav,
-                    &base,
-                    &copy_rel,
-                    bytes,
-                    &mut cache,
-                    PutCondition::IfNoneMatchStar,
-                )
-                .await?
-                {
-                    if let Ok(meta) = fs::metadata(&copy_disk) {
-                        manifest.files.insert(
-                            copy_rel.clone(),
-                            ManifestEntry {
-                                sha256: sha256_bytes(bytes),
-                                size: meta.len(),
-                                mtime_ms: file_mtime_ms(&meta),
-                                remote_etag: copy_etag,
-                                remote_modified: None,
-                                synced_at: now_iso(),
-                                remote_only: false,
-                            },
-                        );
-                    }
-                }
-            } else {
-                // Offline resolution: set baseline to the conflicting remote version so local
-                // wins cleanly as a one-sided modification when WebDAV reconnects.
-                manifest.files.insert(
-                    rel.clone(),
-                    ManifestEntry {
-                        sha256: sha256_bytes(bytes),
-                        size: bytes.len() as u64,
-                        mtime_ms: 0,
-                        remote_etag: conflict.remote_etag.clone(),
-                        remote_modified: Some(conflict.remote_updated_at.clone()),
-                        synced_at: now_iso(),
-                        remote_only: false,
-                    },
-                );
             }
 
             if registered_in_snapshot {
@@ -1719,9 +2125,27 @@ pub async fn resolve_conflict_on_disk(
                 let bytes = fs::read(&local_disk_path)
                     .map_err(|e| format!("读取本地冲突文件失败 ({}): {}", rel, e))?;
                 let mut cache = HashSet::new();
-                let cond = match conflict.remote_etag.as_deref() {
-                    Some(t) => PutCondition::IfMatch(t),
-                    None => PutCondition::Unconditional,
+                let cond = match conflict
+                    .remote_etag
+                    .as_deref()
+                    .and_then(|t| strong_if_match_header(t).map(|_| t))
+                {
+                    Some(strong_tag) => PutCondition::IfMatch(strong_tag),
+                    None => {
+                        let rem_bytes = remote_bytes.as_ref().ok_or_else(|| {
+                            "服务端未提供强 ETag 且缺少远端基线缓存，为防止覆盖远端更新，请先重新同步"
+                                .to_string()
+                        })?;
+                        let (live_rem, _) =
+                            download_bytes(&client, &device_cfg.webdav, &base, &rel).await?;
+                        if sha256_bytes(&live_rem) != sha256_bytes(rem_bytes) {
+                            return Err(
+                                "处理冲突期间远端文件再次被其他设备修改，请重新同步后再解决此冲突"
+                                    .to_string(),
+                            );
+                        }
+                        protected_replace(None, Some(&conflict.remote_updated_at))?
+                    }
                 };
                 match upload_bytes(
                     &client,
@@ -1781,7 +2205,8 @@ pub async fn resolve_conflict_on_disk(
     manifest.conflicts.remove(pos);
     save_manifest(root, &manifest)?;
     let _ = fs::remove_file(&blob_path);
-    load_vault_from_disk(root, device_cfg)
+    // Read-only load: frontend explicitly acknowledges ONLY if guard accepts this snapshot (P0-B)
+    load_vault_from_disk_readonly(root, device_cfg)
 }
 
 #[cfg(test)]
@@ -1796,12 +2221,65 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn insufficient_or_malformed_listing_cannot_authorize_deletion() {
+        let xml = r#"<multistatus xmlns="DAV:">
+          <response><href>/vault/</href><propstat><prop><resourcetype><collection/></resourcetype></prop>
+              <status>HTTP/1.1 200 OK</status></propstat></response>
+          <response><href><![CDATA[/vault/file.txt]]></href><propstat><prop><resourcetype/></prop>
+              <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
+        let parse = |s: &str| parse_propfind_xml(s, "/vault/", "");
+        let parsed = parse(xml).unwrap();
+        assert!(parsed.verified_complete);
+        assert_eq!(parsed.entries[0].relative_path, "file.txt");
+        for invalid in [
+            xml.replace("<href><![CDATA[/vault/file.txt]]></href>", ""),
+            xml.replace("<![CDATA[/vault/file.txt]]>", ""),
+            xml.replace("/vault/file.txt", "/another/file.txt"),
+            xml.replace("/vault/file.txt", "/vault/%FF"),
+            xml.replace("/vault/file.txt", "/vault/%ZZ"),
+            xml.replace("<href><![CDATA[/vault/file.txt]]></href>", "<href>/vault/<lost/>file.txt</href>"),
+            xml.replace("HTTP/1.1 200 OK", "HTTP/x 200 OK"),
+            xml.replace("HTTP/1.1 200 OK", "HTTP/1.1 200 OK</status><status>HTTP/1.1 403 Forbidden"),
+            xml.replace("HTTP/1.1 200 OK", "HTTP/1.1 403 200 OK"),
+            xml.replace("</multistatus>", ""),
+            xml.replace("<status>HTTP/1.1 200 OK</status>", ""),
+        ] {
+            assert!(!parse(&invalid).is_ok_and(|listing| listing.verified_complete), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn replacements_need_a_validator_and_downloads_do_not_clobber_new_local_edits() {
+        assert!(protected_replace(None, None).is_err());
+        assert!(protected_replace(Some(r#"W/"weak""#), Some("not a date")).is_err());
+        assert!(matches!(protected_replace(Some("strong"), None), Ok(PutCondition::IfMatch(_))));
+        assert!(matches!(protected_replace(Some(r#"W/"weak""#), Some("Sun, 06 Nov 1994 08:49:37 GMT")),
+            Ok(PutCondition::IfUnmodifiedSince(_))));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("guides/changed.md");
+        commit_download(dir.path(), &dest, None, b"other writer").unwrap();
+        assert!(commit_download(dir.path(), &dest, Some(b"stale"), b"remote").is_err());
+        assert!(commit_download(dir.path(), &dest, None, b"remote").is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"other writer");
+        for rel in ["vault.json", "boards/b1.json", "tables/data.json"] {
+            let path = dir.path().join(rel);
+            write_new_file(&path, b"local").unwrap();
+            assert!(commit_download(dir.path(), &path, Some(b"local"), b"{broken").is_err());
+            assert_eq!(fs::read(path).unwrap(), b"local");
+        }
+        assert!(validate_protocol_payload(Path::new("files/config.json"), b"{draft").is_ok());
+    }
+
+    #[test]
     fn parses_multistatus_xml_with_various_namespaces_and_utf8_names() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
         <D:multistatus xmlns:D="DAV:">
           <D:response>
             <D:href>/dav/BentoVault/</D:href>
-            <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+            <D:propstat>
+              <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
           </D:response>
           <D:response>
             <D:href>/dav/BentoVault/guides/%E9%83%A8%E7%BD%B2%E6%89%8B%E5%86%8C.md</D:href>
@@ -1811,20 +2289,93 @@ mod tests {
                 <D:getetag>"abc-123"</D:getetag>
                 <D:getcontentlength>42</D:getcontentlength>
               </D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
             </D:propstat>
           </D:response>
         </D:multistatus>"#;
 
-        let entries = parse_propfind_xml(xml, "/dav/BentoVault/").unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].relative_path, "guides/部署手册.md");
-        assert!(!entries[0].is_dir);
-        assert_eq!(entries[0].etag.as_deref(), Some("abc-123"));
-        assert_eq!(entries[0].size, 42);
+        let parsed = parse_propfind_xml(xml, "/dav/BentoVault/", "").unwrap();
+        assert!(parsed.verified_complete);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].relative_path, "guides/部署手册.md");
+        assert!(!parsed.entries[0].is_dir);
+        assert_eq!(parsed.entries[0].etag.as_deref(), Some("abc-123"));
+        assert_eq!(parsed.entries[0].size, 42);
+    }
+
+    #[test]
+    fn propfind_parser_rejects_html_empty_403_bare_and_marks_stateless_incomplete() {
+        // 1. HTML gateway page (HTTP 200 disguised response)
+        assert!(parse_propfind_xml("<html><body>OK</body></html>", "/dav/BentoVault/", "").is_err());
+
+        // 2. Empty <multistatus/> with no responses
+        assert!(parse_propfind_xml(
+            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>"#,
+            "/dav/BentoVault/",
+            ""
+        )
+        .is_err());
+
+        // 3. HTTP 207 containing response-level 403 Forbidden
+        let xml_403_resp = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/dav/BentoVault/files/</d:href>
+            <d:status>HTTP/1.1 403 Forbidden</d:status>
+          </d:response>
+        </d:multistatus>"#;
+        assert!(parse_propfind_xml(xml_403_resp, "/dav/BentoVault/", "files").is_err());
+
+        // 4. HTTP 207 containing propstat-level 403 Forbidden
+        let xml_403_propstat = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/dav/BentoVault/files/</d:href>
+            <d:propstat>
+              <d:prop><d:resourcetype/></d:prop>
+              <d:status>HTTP/1.1 403 Forbidden</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+        assert!(parse_propfind_xml(xml_403_propstat, "/dav/BentoVault/", "files").is_err());
+
+        // 5. Response that contains an unrelated href (missing queried directory self-entry)
+        let xml_wrong_dir = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/dav/OtherFolder/</d:href>
+            <d:propstat>
+              <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+              <d:status>HTTP/1.1 200 OK</d:status>
+            </d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+        assert!(parse_propfind_xml(xml_wrong_dir, "/dav/BentoVault/", "files").is_err());
+
+        // 6. Bare <response><href>...</href></response> with NO status and NO propstat MUST be rejected (P0-E)!
+        let xml_bare = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/dav/BentoVault/guides/</d:href>
+          </d:response>
+        </d:multistatus>"#;
+        assert!(parse_propfind_xml(xml_bare, "/dav/BentoVault/", "guides").is_err());
+
+        // 7. <propstat> missing explicit 2xx <status> MUST mark verified_complete = false (disabling deletions, P0-E)!
+        let xml_no_status = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/dav/BentoVault/guides/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+        let parsed = parse_propfind_xml(xml_no_status, "/dav/BentoVault/", "guides").unwrap();
+        assert!(!parsed.verified_complete);
     }
 
     #[derive(Default)]
     struct MockDavState {
+        omitted: Option<String>,
         files: HashMap<String, (Vec<u8>, String)>,
         dirs: HashSet<String>,
     }
@@ -1982,7 +2533,7 @@ mod tests {
                                     r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">"#,
                                 );
                                 xml.push_str(&format!(
-                                    "<d:response><d:href>{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>",
+                                    "<d:response><d:href>{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                                     dir
                                 ));
                                 let mut seen_subdirs: HashSet<String> = HashSet::new();
@@ -1991,7 +2542,7 @@ mod tests {
                                         if let Some(first) = rest.split('/').next() {
                                             if !first.is_empty() && seen_subdirs.insert(first.to_string()) {
                                                 xml.push_str(&format!(
-                                                    "<d:response><d:href>{}/{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>",
+                                                    "<d:response><d:href>{}/{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                                                     dir, first
                                                 ));
                                             }
@@ -1999,10 +2550,11 @@ mod tests {
                                     }
                                 }
                                 for (fpath, (data, etag)) in &guard.files {
+                                    if guard.omitted.as_ref() == Some(fpath) { continue; }
                                     if let Some(rest) = fpath.strip_prefix(&prefix) {
                                         if !rest.contains('/') {
                                             xml.push_str(&format!(
-                                                "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"{}\"</d:getetag><d:getcontentlength>{}</d:getcontentlength></d:prop></d:propstat></d:response>",
+                                                "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>\"{}\"</d:getetag><d:getcontentlength>{}</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                                                 fpath,
                                                 etag,
                                                 data.len()
@@ -2010,7 +2562,7 @@ mod tests {
                                         } else if let Some(first) = rest.split('/').next() {
                                             if seen_subdirs.insert(first.to_string()) {
                                                 xml.push_str(&format!(
-                                                    "<d:response><d:href>{}/{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>",
+                                                    "<d:response><d:href>{}/{}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                                                     dir, first
                                                 ));
                                             }
@@ -2153,6 +2705,13 @@ mod tests {
         assert_eq!(r2.uploaded, 0);
         assert_eq!(r2.downloaded, 0);
 
+        let original = fs::read(dir.path().join("guides/sync.md")).unwrap();
+        remote_state.lock().unwrap().omitted = Some("/dav/BentoVault/guides/sync.md".into());
+        assert!(sync_vault_with_webdav(dir.path(), &r2.snapshot, &device_cfg)
+            .await.unwrap_err().contains("防误删"));
+        assert_eq!(fs::read(dir.path().join("guides/sync.md")).unwrap(), original);
+        remote_state.lock().unwrap().omitted = None;
+
         // 3. Inject >1MB remote large file -> indexed as remote-only, NOT downloaded!
         let big_bytes = vec![0x5Au8; 1_200_000];
         let big_etag = sha256_bytes(&big_bytes)[..12].to_string();
@@ -2165,6 +2724,30 @@ mod tests {
             .unwrap();
         assert_eq!(r3.remote_only_indexed, 1);
         assert!(!dir.path().join("files/params/firmware.bin").exists());
+        let firmware: VaultFileItem = serde_json::from_value(serde_json::json!({
+            "id": "fw", "name": "firmware.bin", "relativePath": "files/params/firmware.bin",
+            "extension": "bin", "category": "binary", "mimeType": "application/octet-stream",
+            "sizeBytes": 1200000, "updatedAt": now_iso(), "syncState": "remote-only"
+        })).unwrap();
+        let manifest = crate::storage::manifest_path(dir.path());
+        let before = fs::read(&manifest).unwrap();
+        let mut paused = device_cfg.clone();
+        paused.webdav.enabled = false;
+        assert!(download_single_remote_file(dir.path(), &paused, &firmware)
+            .await.unwrap_err().contains("暂停"));
+        let mut changed = device_cfg.clone();
+        changed.webdav.remote_base_path = "/Other".into();
+        assert!(download_single_remote_file(dir.path(), &changed, &firmware)
+            .await.unwrap_err().contains("目标"));
+        let mut absent = firmware.clone();
+        absent.relative_path = "files/params/untracked.bin".into();
+        assert!(download_single_remote_file(dir.path(), &device_cfg, &absent)
+            .await.unwrap_err().contains("索引"));
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert!(!dir.path().join(&firmware.relative_path).exists());
+        let cached = download_single_remote_file(dir.path(), &device_cfg, &firmware).await.unwrap();
+        assert_eq!(cached.sync_state, "synced");
+        assert_eq!(fs::read(dir.path().join(&firmware.relative_path)).unwrap(), vec![0x5A; 1_200_000]);
 
         // 4. Dual-device concurrent edit on guides/sync.md -> conflict copy created, local preserved!
         let mut edited = r3.snapshot.clone();
@@ -2355,6 +2938,7 @@ mod tests {
                         text_content: Some("kp: 1\n".into()),
                         preview_data_url: None,
                         binary_base64: None,
+                        conflict_source_relative_path: None,
                     }],
                 },
             }],
@@ -2381,7 +2965,16 @@ mod tests {
         assert_eq!(r2.status.conflicts.len(), 1);
         let cid = r2.status.conflicts[0].id.clone();
 
-        // 1. keep-local with unreachable server MUST fail and keep conflict intact for retry
+        let local_path = dir.path().join("files/params/pid.yaml");
+        let previous = fs::read(&local_path).unwrap();
+        fs::write(&local_path, b"changed after preview").unwrap();
+        assert!(resolve_conflict_on_disk(dir.path(), &r2.snapshot, &device_cfg, &cid, "keep-remote")
+            .await.unwrap_err().contains("已变化"));
+        assert_eq!(fs::read(&local_path).unwrap(), b"changed after preview");
+        assert_eq!(load_manifest(dir.path()).conflicts.len(), 1);
+        fs::write(&local_path, previous).unwrap();
+
+        // 1. keep-local with a changed target must keep the conflict intact for retry
         let mut broken_cfg = device_cfg.clone();
         broken_cfg.webdav.endpoint_url = "http://127.0.0.1:1/dav".into();
         let err = resolve_conflict_on_disk(dir.path(), &r2.snapshot, &broken_cfg, &cid, "keep-local")
@@ -2389,17 +2982,67 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(load_manifest(dir.path()).conflicts.len(), 1);
 
+        // 1b. If remote pid.yaml changed concurrently (ETag mismatch -> 412), keep-both MUST fail
+        // WITHOUT writing any local conflict copy or clearing the conflict record (P1-3)!
+        let copy_rel_existing = r2.status.conflicts[0].conflict_copy_path.clone();
+        remote_state.lock().unwrap().files.insert(
+            "/dav/VaultConflict/files/params/pid.yaml".into(),
+            (b"kp: 4-newer-remote\n".to_vec(), "etag-rem-4".into()),
+        );
+        let err_rel_412 =
+            resolve_conflict_on_disk(dir.path(), &r2.snapshot, &device_cfg, &cid, "keep-both").await;
+        assert!(err_rel_412.is_err());
+        assert_eq!(load_manifest(dir.path()).conflicts.len(), 1);
+        assert!(!dir.path().join(&copy_rel_existing).exists());
+        // Restore expected remote ETag
+        remote_state.lock().unwrap().files.insert(
+            "/dav/VaultConflict/files/params/pid.yaml".into(),
+            (b"kp: 3-remote\n".to_vec(), "etag-rem-3".into()),
+        );
+
+        // 1c. Pre-existing local file at attempt 0 (`copy_rel_existing`) AND pre-existing remote file
+        // at attempt 1 (`*-1.yaml`) MUST BOTH remain untouched; keep-both automatically skips both
+        // collisions and creates `*-2.yaml` cleanly (P1-3)!
+        let precious_local_copy = dir.path().join(&copy_rel_existing);
+        fs::write(&precious_local_copy, b"precious-local-file").unwrap();
+        let copy_rel_attempt_1 = match copy_rel_existing.rsplit_once('.') {
+            Some((stem, ext)) => format!("{}-1.{}", stem, ext),
+            None => format!("{}-1", copy_rel_existing),
+        };
+        remote_state.lock().unwrap().files.insert(
+            format!("/dav/VaultConflict/{}", copy_rel_attempt_1),
+            (b"pre-existing-remote-copy".to_vec(), "etag-pre-copy".into()),
+        );
+        // Remove any backup copy left on remote by the 1b 412 test so copy_rel_existing is purely local
+        remote_state
+            .lock()
+            .unwrap()
+            .files
+            .remove(&format!("/dav/VaultConflict/{}", copy_rel_existing));
+
         // 2. keep-both registers FileVault conflict copy AND survives subsequent save + reload + SAME-SERVER re-sync!
         let resolved =
             resolve_conflict_on_disk(dir.path(), &r2.snapshot, &device_cfg, &cid, "keep-both")
                 .await
                 .unwrap();
+        assert_eq!(fs::read(&precious_local_copy).unwrap(), b"precious-local-file");
+        assert_eq!(
+            remote_state
+                .lock()
+                .unwrap()
+                .files
+                .get(&format!("/dav/VaultConflict/{}", copy_rel_attempt_1))
+                .map(|(b, _)| b.clone()),
+            Some(b"pre-existing-remote-copy".to_vec())
+        );
         save_vault_to_disk(dir.path(), &resolved).unwrap();
         let reloaded = load_vault_from_disk(dir.path(), &device_cfg).unwrap();
         if let BentoCard::FileVault { data, .. } = &reloaded.cards[0] {
             assert_eq!(data.files.len(), 2);
             assert_eq!(data.files[0].text_content.as_deref(), Some("kp: 2-local\n"));
             assert_eq!(data.files[1].text_content.as_deref(), Some("kp: 3-remote\n"));
+            assert_ne!(data.files[1].relative_path, copy_rel_existing);
+            assert_ne!(data.files[1].relative_path, copy_rel_attempt_1);
             assert!(dir.path().join(&data.files[1].relative_path).is_file());
         } else {
             panic!("expected FileVault card");

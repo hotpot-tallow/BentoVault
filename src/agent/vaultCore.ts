@@ -154,12 +154,42 @@ function validateSafeBoardId(boardId: string): string {
   return trimmed;
 }
 
-function atomicWriteBuffer(filePath: string, data: Buffer | string): void {
+// Shared with storage::acquire_vault_writer. A crashed writer leaves a visible lock,
+// never steal it based solely on elapsed time (large imports can take minutes).
+function withVaultWriter<T>(root: string, run: () => T): T {
+  const dir = path.join(root, '.bentovault');
+  fs.mkdirSync(dir, { recursive: true });
+  const lock = path.join(dir, 'write.lock');
+  let fd: number;
+  try {
+    fd = fs.openSync(lock, 'wx');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    throw new Error('仓库正在写入，请稍后重试。若应用异常退出，请确认所有写入进程已关闭后清理 ' + lock);
+  }
+  try {
+    fs.writeFileSync(fd, String(process.pid));
+    return run();
+  } finally {
+    fs.closeSync(fd);
+    fs.unlinkSync(lock);
+  }
+}
+
+function atomicWriteBuffer(filePath: string, data: Buffer | string, createOnly = false): void {
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, `.${base}.${process.pid}.${atomicSeq++}.bvtmp`);
-  fs.writeFileSync(tmp, data);
+  fs.writeFileSync(tmp, data, { flag: 'wx' });
+  if (createOnly) {
+    try {
+      fs.copyFileSync(tmp, filePath, fs.constants.COPYFILE_EXCL);
+    } finally {
+      fs.unlinkSync(tmp);
+    }
+    return;
+  }
 
   const retryDelays = [15, 30, 60, 100, 150];
   let attempt = 0;
@@ -266,6 +296,7 @@ export function loadVaultSnapshotFromDisk(vaultRoot: string): VaultSnapshot {
           }
           try {
             const tbl = JSON.parse(rawTbl) as TableDiskFile;
+            if (!Array.isArray(tbl.rows) || !Array.isArray(tbl.columns)) throw new Error('速查表结构不完整');
             card.data.viewMode = tbl.viewMode;
             card.data.columns = tbl.columns;
             card.data.rows = tbl.rows;
@@ -328,23 +359,280 @@ export function loadVaultSnapshotFromDisk(vaultRoot: string): VaultSnapshot {
   };
 }
 
+function stripCardForBoardDisk(card: BentoCard): BentoCard {
+  const stripped = structuredClone(card);
+  if (stripped.type === 'guide') {
+    for (const guide of stripped.data.guides) {
+      guide.filePath = normalizeRelPath(guide.filePath);
+      guide.markdown = '';
+    }
+  } else if (stripped.type === 'cheatsheet') {
+    stripped.data.tablePath = normalizeRelPath(stripped.data.tablePath);
+    stripped.data.rows = [];
+  } else if (stripped.type === 'fileVault') {
+    stripped.data.folderPath = normalizeRelPath(stripped.data.folderPath);
+    for (const f of stripped.data.files) {
+      f.relativePath = normalizeRelPath(f.relativePath);
+      delete f.textContent;
+      delete f.previewDataUrl;
+      delete f.binaryBase64;
+    }
+  }
+  return stripped;
+}
+
+function mergeChangedFields<T extends object>(base: T, incoming: T, disk: T): T {
+  const result = structuredClone(disk);
+  for (const key of Object.keys(incoming) as (keyof T)[]) {
+    if (JSON.stringify(base[key]) !== JSON.stringify(incoming[key])) result[key] = incoming[key];
+  }
+  return result;
+}
+
+function mergeBoardCardsAgainstDisk(
+  baseCards: BentoCard[],
+  nextCards: BentoCard[],
+  diskCards: BentoCard[],
+): BentoCard[] {
+  const baseMap = new Map(baseCards.map((c) => [c.id, stripCardForBoardDisk(c)]));
+  const out = diskCards.map((c) => stripCardForBoardDisk(c));
+
+  for (const ncRaw of nextCards) {
+    const nc = stripCardForBoardDisk(ncRaw);
+    const bc = baseMap.get(nc.id);
+    if (!bc) {
+      if (!out.some((c) => c.id === nc.id)) {
+        out.push(nc);
+      }
+      continue;
+    }
+    if (JSON.stringify(nc) === JSON.stringify(bc)) {
+      // Untouched by Agent -> keep whatever Desktop concurrently saved on disk
+      continue;
+    }
+    const idx = out.findIndex((c) => c.id === nc.id);
+    if (idx < 0) {
+      out.push(nc);
+      continue;
+    }
+    const dc = out[idx];
+    if (JSON.stringify(dc) === JSON.stringify(bc)) {
+      // Disk untouched -> write Agent's updated card cleanly
+      out[idx] = nc;
+      continue;
+    }
+    // Both Agent and Desktop changed the same card: merge items without clobbering sibling additions
+    if (bc.type === 'guide' && nc.type === 'guide' && dc.type === 'guide') {
+      const merged = structuredClone(dc);
+      const bGuides = new Map(bc.data.guides.map((g) => [g.id, g]));
+      for (const ng of nc.data.guides) {
+        const bg = bGuides.get(ng.id);
+        if (!bg) {
+          if (!merged.data.guides.some((g) => g.id === ng.id)) merged.data.guides.push(ng);
+        } else if (JSON.stringify(ng) !== JSON.stringify(bg)) {
+          const gi = merged.data.guides.findIndex((g) => g.id === ng.id);
+          if (gi >= 0) merged.data.guides[gi] = mergeChangedFields(bg, ng, merged.data.guides[gi]);
+          else merged.data.guides.push(ng);
+        }
+      }
+      out[idx] = merged;
+    } else if (bc.type === 'fileVault' && nc.type === 'fileVault' && dc.type === 'fileVault') {
+      const merged = structuredClone(dc);
+      const bFiles = new Map(bc.data.files.map((f) => [f.id, f]));
+      for (const nf of nc.data.files) {
+        const bf = bFiles.get(nf.id);
+        if (!bf) {
+          if (!merged.data.files.some((f) => f.id === nf.id)) merged.data.files.push(nf);
+        } else if (JSON.stringify(nf) !== JSON.stringify(bf)) {
+          const fi = merged.data.files.findIndex((f) => f.id === nf.id);
+          if (fi >= 0) merged.data.files[fi] = mergeChangedFields(bf, nf, merged.data.files[fi]);
+          else merged.data.files.push(nf);
+        }
+      }
+      out[idx] = merged;
+    } else if (bc.type === 'shortcuts' && nc.type === 'shortcuts' && dc.type === 'shortcuts') {
+      const merged = structuredClone(dc);
+      const bItems = new Map(bc.data.items.map((i) => [i.id, i]));
+      for (const ni of nc.data.items) {
+        const bi = bItems.get(ni.id);
+        if (!bi) {
+          if (!merged.data.items.some((i) => i.id === ni.id)) merged.data.items.push(ni);
+        } else if (JSON.stringify(ni) !== JSON.stringify(bi)) {
+          const ii = merged.data.items.findIndex((i) => i.id === ni.id);
+          if (ii >= 0) merged.data.items[ii] = ni;
+          else merged.data.items.push(ni);
+        }
+      }
+      out[idx] = merged;
+    } else {
+      out[idx] = nc;
+    }
+  }
+  return out;
+}
+
+let agentConflictSeq = 0;
+
+function buildAgentConflictRelPath(relPath: string): string {
+  const ts = Date.now();
+  const seq = ++agentConflictSeq;
+  const dot = relPath.lastIndexOf('.');
+  const slash = relPath.lastIndexOf('/');
+  if (dot > slash && dot > 0) {
+    return `${relPath.slice(0, dot)}.conflict-local-${ts}-${seq}${relPath.slice(dot)}`;
+  }
+  return `${relPath}.conflict-local-${ts}-${seq}`;
+}
+
+function mergeTableDiskFiles(
+  baseTable: TableDiskFile,
+  nextTable: TableDiskFile,
+  diskTable: TableDiskFile,
+): TableDiskFile {
+  const out: TableDiskFile = {
+    viewMode:
+      nextTable.viewMode !== baseTable.viewMode ? nextTable.viewMode : diskTable.viewMode,
+    columns:
+      JSON.stringify(nextTable.columns) !== JSON.stringify(baseTable.columns)
+        ? structuredClone(nextTable.columns)
+        : structuredClone(diskTable.columns),
+    rows: structuredClone(diskTable.rows),
+  };
+
+  const baseRowMap = new Map(baseTable.rows.map((r) => [r.id, r]));
+  for (const nr of nextTable.rows) {
+    const br = baseRowMap.get(nr.id);
+    if (br && JSON.stringify(nr) === JSON.stringify(br)) {
+      continue;
+    }
+    const idx = out.rows.findIndex((r) => r.id === nr.id);
+    if (idx < 0) {
+      out.rows.push(structuredClone(nr));
+      continue;
+    }
+    const dr = out.rows[idx];
+    if (br && JSON.stringify(dr) === JSON.stringify(br)) {
+      out.rows[idx] = structuredClone(nr);
+    } else if (JSON.stringify(dr) !== JSON.stringify(nr)) {
+      // Both Desktop and Agent edited the exact same row differently -> preserve both rows
+      out.rows[idx] = structuredClone(nr);
+      out.rows.push({
+        ...structuredClone(dr),
+        id: `${dr.id}-conflict-${Date.now()}-${++agentConflictSeq}`,
+      });
+    }
+  }
+  return out;
+}
+
 /**
- * Non-destructive save: writes vault.json, boards/<id>.json, guides/*.md, tables/*.json,
- * and text files under files/** without ever deleting pre-existing user files on disk.
+ * Non-destructive save: writes only files/boards actually modified relative to `baseline`
+ * (or missing on disk), 3-way merges concurrent Desktop edits on tables/boards/vault.json,
+ * saves a conflict copy if both sides modified the same text/guide body, and strictly aborts
+ * if any existing JSON became corrupt on disk.
  */
-export function saveVaultSnapshotNonDestructive(vaultRoot: string, snapshot: VaultSnapshot): void {
+export function saveVaultSnapshotNonDestructive(
+  vaultRoot: string,
+  snapshot: VaultSnapshot,
+  baseline?: VaultSnapshot,
+): void {
+  withVaultWriter(vaultRoot, () => saveUnderLock(vaultRoot, snapshot, baseline));
+}
+
+function saveUnderLock(
+  vaultRoot: string,
+  snapshot: VaultSnapshot,
+  baseline?: VaultSnapshot,
+  publishImport?: () => void,
+): void {
+  // Validate all JSON and compute all merges before committing any body. The checked
+  // version is the exact input to the merge, not another read after the merge.
+  const pending = new Map<string, { expected: string | null; data: string }>();
+  const read = (p: string) => fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null;
+  function plan(p: string, expected: string | null, data: string) {
+    if (pending.has(p)) throw new Error('同一批修改中存在重复路径，已停止写入 ' + p);
+    if (expected !== data) pending.set(p, { expected, data });
+  }
+
   for (const sub of ['boards', 'guides', 'tables', 'files', 'assets/images']) {
     fs.mkdirSync(path.join(vaultRoot, sub), { recursive: true });
   }
 
-  const meta: VaultMetaDisk = {
-    version: snapshot.version,
-    vaultName: snapshot.vaultName,
-    theme: snapshot.theme,
-    activeBoardId: snapshot.activeBoardId,
-    boards: snapshot.boards,
-  };
-  atomicWriteBuffer(path.join(vaultRoot, 'vault.json'), JSON.stringify(meta, null, 2) + '\n');
+  // Index baseline content so untouched guides/tables/files are NEVER overwritten if Desktop edited them concurrently
+  const baseGuidesByPath = new Map<string, string>();
+  const baseTablesByPath = new Map<string, TableDiskFile>();
+  const baseFilesByPath = new Map<string, string>();
+  const baseCardsByBoard = new Map<string, BentoCard[]>();
+  if (baseline) {
+    for (const b of baseline.boards) baseCardsByBoard.set(b.id, []);
+    for (const card of baseline.cards) {
+      const bucket = baseCardsByBoard.get(card.boardId) ?? [];
+      bucket.push(card);
+      baseCardsByBoard.set(card.boardId, bucket);
+      if (card.type === 'guide') {
+        for (const g of card.data.guides) {
+          baseGuidesByPath.set(normalizeRelPath(g.filePath), g.markdown);
+        }
+      } else if (card.type === 'cheatsheet') {
+        baseTablesByPath.set(normalizeRelPath(card.data.tablePath), {
+          viewMode: card.data.viewMode,
+          columns: structuredClone(card.data.columns),
+          rows: structuredClone(card.data.rows),
+        });
+      } else if (card.type === 'fileVault') {
+        for (const f of card.data.files) {
+          if (typeof f.textContent === 'string') {
+            baseFilesByPath.set(normalizeRelPath(f.relativePath), f.textContent);
+          }
+        }
+      }
+    }
+  }
+
+  const metaPath = path.join(vaultRoot, 'vault.json');
+  const metaChangedVsBase =
+    !baseline ||
+    !fs.existsSync(metaPath) ||
+    baseline.version !== snapshot.version ||
+    baseline.vaultName !== snapshot.vaultName ||
+    baseline.theme !== snapshot.theme ||
+    baseline.activeBoardId !== snapshot.activeBoardId ||
+    JSON.stringify(baseline.boards) !== JSON.stringify(snapshot.boards);
+
+  const existingMeta = read(metaPath);
+  let diskMeta: VaultMetaDisk | undefined;
+  if (baseline) {
+    if (existingMeta === null) throw new Error('仓库缺少 vault.json，已停止写入');
+    try {
+      diskMeta = JSON.parse(existingMeta) as VaultMetaDisk;
+      if (!Array.isArray(diskMeta.boards)) throw new Error('缺少看板列表');
+    } catch (err) {
+      throw new Error('重新读取 vault.json 损坏，已中止写入以防覆盖 ' + String(err));
+    }
+  }
+  if (metaChangedVsBase) {
+    let boardsToWrite = snapshot.boards;
+    if (baseline && diskMeta) {
+      const baseBoardIds = new Set(baseline.boards.map((b) => b.id));
+      const nextBoardIds = new Set(snapshot.boards.map((b) => b.id));
+      const mergedBoards = [...snapshot.boards];
+      for (const db of diskMeta.boards ?? []) {
+        if (!baseBoardIds.has(db.id) && !nextBoardIds.has(db.id)) {
+          mergedBoards.push(db);
+        }
+      }
+      boardsToWrite = mergedBoards;
+    }
+    const meta: VaultMetaDisk = {
+      version: snapshot.version,
+      vaultName: snapshot.vaultName,
+      theme: snapshot.theme,
+      activeBoardId: snapshot.activeBoardId,
+      boards: boardsToWrite,
+    };
+    const metaJson = JSON.stringify(meta, null, 2) + '\n';
+    plan(metaPath, existingMeta, metaJson);
+  }
 
   const cardsByBoard = new Map<string, BentoCard[]>();
   for (const b of snapshot.boards) cardsByBoard.set(b.id, []);
@@ -352,33 +640,73 @@ export function saveVaultSnapshotNonDestructive(vaultRoot: string, snapshot: Vau
   for (const card of snapshot.cards) {
     const stripped = structuredClone(card);
     if (stripped.type === 'guide') {
+      const extraConflictGuides: GuideItem[] = [];
       for (const guide of stripped.data.guides) {
         const rel = normalizeRelPath(guide.filePath);
         guide.filePath = rel;
         const diskPath = safeJoin(vaultRoot, rel);
-        const existing = fs.existsSync(diskPath) ? fs.readFileSync(diskPath, 'utf8') : null;
-        if (existing !== guide.markdown) {
-          atomicWriteBuffer(diskPath, guide.markdown);
+        const diskExists = fs.existsSync(diskPath);
+        const baseContent = baseline !== undefined ? baseGuidesByPath.get(rel) : undefined;
+        const unchangedFromBase = baseContent !== undefined && baseContent === guide.markdown;
+        if (!diskExists || !unchangedFromBase) {
+          const existing = diskExists ? fs.readFileSync(diskPath, 'utf8') : null;
+          if (existing !== guide.markdown) {
+            if (existing !== null && baseContent === undefined) {
+              throw new Error('攻略路径已被占用，请换一个文件名 ' + rel);
+            }
+            if (existing !== null && existing !== baseContent) {
+              // Both Desktop and Agent modified the SAME guide -> preserve Desktop's disk edit as a visible conflict copy
+              const copyRel = buildAgentConflictRelPath(rel);
+              plan(safeJoin(vaultRoot, copyRel), null, existing);
+              extraConflictGuides.push({
+                ...structuredClone(guide),
+                id: `${guide.id}-conflict-${Date.now()}-${agentConflictSeq}`,
+                title: `${guide.title}（并发编辑保留副本）`,
+                filePath: copyRel,
+                markdown: '',
+                tags: Array.from(new Set([...guide.tags, '冲突副本'])),
+              });
+            }
+            plan(diskPath, existing, guide.markdown);
+          }
         }
         guide.markdown = '';
+      }
+      if (extraConflictGuides.length > 0) {
+        stripped.data.guides.push(...extraConflictGuides);
       }
     } else if (stripped.type === 'cheatsheet') {
       const rel = normalizeRelPath(stripped.data.tablePath);
       stripped.data.tablePath = rel;
       const diskPath = safeJoin(vaultRoot, rel);
-      const tablePayload: TableDiskFile = {
+      const nextTable: TableDiskFile = {
         viewMode: stripped.data.viewMode,
         columns: stripped.data.columns,
         rows: stripped.data.rows,
       };
-      const json = JSON.stringify(tablePayload, null, 2) + '\n';
-      const existing = fs.existsSync(diskPath) ? fs.readFileSync(diskPath, 'utf8') : null;
-      if (existing !== json) {
-        atomicWriteBuffer(diskPath, json);
+      const baseTable = baseline !== undefined ? baseTablesByPath.get(rel) : undefined;
+      const nextJson = JSON.stringify(nextTable, null, 2) + '\n';
+      const baseJson = baseTable ? JSON.stringify(baseTable, null, 2) + '\n' : null;
+      const existing = read(diskPath);
+      let diskTable: TableDiskFile | undefined;
+      if (existing !== null) {
+        if (!baseTable) throw new Error('速查表路径已被占用 ' + rel);
+        try {
+          diskTable = JSON.parse(existing) as TableDiskFile;
+          if (!Array.isArray(diskTable.rows) || !Array.isArray(diskTable.columns)) throw new Error('速查表结构不完整');
+        } catch (err) {
+          throw new Error('重新读取速查表 JSON 损坏，已中止写入以防覆盖 ' + rel + ' ' + String(err));
+        }
+      }
+      if (!diskTable || baseJson !== nextJson) {
+        const finalTable = diskTable && baseTable ? mergeTableDiskFiles(baseTable, nextTable, diskTable) : nextTable;
+        const finalJson = JSON.stringify(finalTable, null, 2) + '\n';
+        plan(diskPath, existing, finalJson);
       }
       stripped.data.rows = [];
     } else if (stripped.type === 'fileVault') {
       stripped.data.folderPath = normalizeRelPath(stripped.data.folderPath);
+      const extraConflictFiles: VaultFileItem[] = [];
       for (const f of stripped.data.files) {
         const rel = normalizeRelPath(f.relativePath);
         f.relativePath = rel;
@@ -388,15 +716,45 @@ export function saveVaultSnapshotNonDestructive(vaultRoot: string, snapshot: Vau
           f.syncState !== 'remote-only'
         ) {
           const diskPath = safeJoin(vaultRoot, rel);
-          const existing = fs.existsSync(diskPath) ? fs.readFileSync(diskPath, 'utf8') : null;
-          if (existing !== f.textContent) {
-            atomicWriteBuffer(diskPath, f.textContent);
+          const diskExists = fs.existsSync(diskPath);
+          const baseContent = baseline !== undefined ? baseFilesByPath.get(rel) : undefined;
+          const unchangedFromBase = baseContent !== undefined && baseContent === f.textContent;
+          if (!diskExists || !unchangedFromBase) {
+            const existing = diskExists ? fs.readFileSync(diskPath, 'utf8') : null;
+            if (existing !== f.textContent) {
+              if (existing !== null && baseContent === undefined) {
+                throw new Error('文件已存在且缺少可验证的原始正文，请改名或先重新加载 ' + rel);
+              }
+              if (existing !== null && existing !== baseContent) {
+                const copyRel = buildAgentConflictRelPath(rel);
+                const copyName = copyRel.split('/').pop() || f.name;
+                plan(safeJoin(vaultRoot, copyRel), null, existing);
+                extraConflictFiles.push({
+                  ...structuredClone(f),
+                  id: `${f.id}-conflict-${Date.now()}-${agentConflictSeq}`,
+                  name: copyName,
+                  relativePath: copyRel,
+                  sizeBytes: Buffer.byteLength(existing, 'utf8'),
+                  note: `并发编辑保留的桌面副本（原文件 ${f.name}）`,
+                  tags: Array.from(new Set([...f.tags, '冲突副本'])),
+                  textContent: undefined,
+                  previewDataUrl: undefined,
+                  binaryBase64: undefined,
+                });
+              }
+              plan(diskPath, existing, f.textContent);
+            }
+            f.sizeBytes = Buffer.byteLength(f.textContent, 'utf8');
+          } else if (diskExists) {
+            f.sizeBytes = fs.statSync(diskPath).size;
           }
-          f.sizeBytes = Buffer.byteLength(f.textContent, 'utf8');
         }
         delete f.textContent;
         delete f.previewDataUrl;
         delete f.binaryBase64;
+      }
+      if (extraConflictFiles.length > 0) {
+        stripped.data.files.push(...extraConflictFiles);
       }
     }
 
@@ -408,28 +766,76 @@ export function saveVaultSnapshotNonDestructive(vaultRoot: string, snapshot: Vau
   for (const [boardId, boardCards] of cardsByBoard.entries()) {
     const safeBoardId = validateSafeBoardId(boardId);
     const boardPath = path.join(vaultRoot, 'boards', `${safeBoardId}.json`);
-    const payload: BoardDiskFile = { boardId, cards: boardCards };
-    const json = JSON.stringify(payload, null, 2) + '\n';
-    const existing = fs.existsSync(boardPath) ? fs.readFileSync(boardPath, 'utf8') : null;
-    if (existing !== json) {
-      atomicWriteBuffer(boardPath, json);
+    const existing = read(boardPath);
+    const diskExists = existing !== null;
+    const baseCards = baseCardsByBoard.get(boardId) ?? [];
+    const baseStripped = baseCards.map(stripCardForBoardDisk);
+    const boardChangedVsBase =
+      !baseline ||
+      !diskExists ||
+      !baseCardsByBoard.has(boardId) ||
+      JSON.stringify(baseStripped) !== JSON.stringify(boardCards);
+
+    let finalCards = boardCards;
+    if (baseline && existing !== null) {
+      let diskBoard: BoardDiskFile;
+      try {
+        diskBoard = JSON.parse(existing) as BoardDiskFile;
+        if (!Array.isArray(diskBoard.cards) || diskBoard.boardId !== boardId) throw new Error('看板结构不匹配');
+      } catch (err) {
+        throw new Error(
+          `重新读取看板文件 JSON 损坏，已中止写入以防覆盖 (boards/${safeBoardId}.json): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!boardChangedVsBase) continue;
+      finalCards = mergeBoardCardsAgainstDisk(baseCards, boardCards, diskBoard.cards);
     }
+
+    const payload: BoardDiskFile = { boardId, cards: finalCards };
+    const json = JSON.stringify(payload, null, 2) + '\n';
+    plan(boardPath, existing, json);
+  }
+
+  function verify(p: string, expected: string | null) {
+    if (read(p) !== expected) throw new Error('文件在提交前发生变化，已停止写入，请重新加载后重试 ' + p);
+  }
+  for (const [p, { expected }] of pending) verify(p, expected);
+  publishImport?.();
+  // Publish the board list only after all referenced files and boards exist.
+  const ordered = [...pending].sort(([a], [b]) => Number(a === metaPath) - Number(b === metaPath));
+  for (const [p, { expected, data }] of ordered) {
+    verify(p, expected);
+    atomicWriteBuffer(p, data, expected === null);
   }
 }
 
+type ImportLocalFileInput = {
+  cardId: string;
+  sourcePath: string;
+  targetName?: string;
+  note?: string;
+  tags?: string[];
+  pinnedTop?: boolean;
+  pinnedOffline?: boolean;
+};
+
 export class VaultAgentCore {
   public readonly vaultRoot: string;
+  private loadedBaseline: VaultSnapshot | null = null;
 
   constructor(overridePath?: string) {
     this.vaultRoot = resolveVaultRoot(overridePath);
   }
 
   private load(): VaultSnapshot {
-    return loadVaultSnapshotFromDisk(this.vaultRoot);
+    const snap = loadVaultSnapshotFromDisk(this.vaultRoot);
+    this.loadedBaseline = structuredClone(snap);
+    return snap;
   }
 
   private save(snapshot: VaultSnapshot): void {
-    saveVaultSnapshotNonDestructive(this.vaultRoot, snapshot);
+    saveVaultSnapshotNonDestructive(this.vaultRoot, snapshot, this.loadedBaseline ?? undefined);
+    this.loadedBaseline = null;
   }
 
   public getVaultInfo() {
@@ -791,6 +1197,9 @@ export class VaultAgentCore {
     }
 
     const relPath = normalizeRelPath(`${card.data.folderPath}/${cleanName}`);
+    if (fs.existsSync(safeJoin(this.vaultRoot, relPath))) {
+      throw new Error('目标文件已存在但未登记，请先更换文件名 ' + relPath);
+    }
     const created: VaultFileItem = {
       id: createId('file'),
       name: cleanName,
@@ -815,15 +1224,11 @@ export class VaultAgentCore {
     return { action: 'created' as const, cardId: card.id, file: { ...created, textContent: undefined } };
   }
 
-  public importLocalFile(input: {
-    cardId: string;
-    sourcePath: string;
-    targetName?: string;
-    note?: string;
-    tags?: string[];
-    pinnedTop?: boolean;
-    pinnedOffline?: boolean;
-  }) {
+  public importLocalFile(input: ImportLocalFileInput) {
+    return withVaultWriter(this.vaultRoot, () => this.importUnderLock(input));
+  }
+
+  private importUnderLock(input: ImportLocalFileInput) {
     const src = path.resolve(input.sourcePath);
     if (!fs.existsSync(src) || !fs.statSync(src).isFile()) {
       throw new Error(`源本地文件不存在: ${src}`);
@@ -835,19 +1240,36 @@ export class VaultAgentCore {
     if (!card) throw new Error(`找不到文件归档模块: ${input.cardId}`);
 
     const cleanName = path.basename((input.targetName || path.basename(src)).trim());
-    const relPath = normalizeRelPath(`${card.data.folderPath}/${cleanName}`);
-    const dest = safeJoin(this.vaultRoot, relPath);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(src, dest);
-
-    const stat = fs.statSync(dest);
-    const ext = getFileExtension(cleanName);
-    const category = classifyFileByExtension(cleanName);
-    const now = nowIso();
-
     const existing = card.data.files.find(
       (f) => f.name.toLowerCase() === cleanName.toLowerCase(),
     );
+    const relPath = normalizeRelPath(existing?.relativePath ?? `${card.data.folderPath}/${cleanName}`);
+    const dest = safeJoin(this.vaultRoot, relPath);
+    const stat = fs.statSync(src);
+    const previous = fs.statSync(dest, { bigint: true, throwIfNoEntry: false });
+    if (previous && !existing) throw new Error('目标文件已存在但未登记，请先更换文件名 ' + relPath);
+    const publish = () => {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      if (!previous) {
+        fs.copyFileSync(src, dest, fs.constants.COPYFILE_EXCL);
+        return;
+      }
+      const tmp = path.join(path.dirname(dest), `.${path.basename(dest)}.${process.pid}.${atomicSeq++}.bvtmp`);
+      fs.copyFileSync(src, tmp, fs.constants.COPYFILE_EXCL);
+      try {
+        const live = fs.statSync(dest, { bigint: true });
+        if (live.ino !== previous.ino || live.size !== previous.size ||
+            live.mtimeNs !== previous.mtimeNs || live.ctimeNs !== previous.ctimeNs) {
+          throw new Error('导入期间目标文件已变化，请重新加载 ' + relPath);
+        }
+        fs.renameSync(tmp, dest);
+      } finally {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+    };
+    const ext = getFileExtension(cleanName);
+    const category = classifyFileByExtension(cleanName);
+    const now = nowIso();
     if (existing) {
       existing.relativePath = relPath;
       existing.sizeBytes = stat.size;
@@ -865,7 +1287,8 @@ export class VaultAgentCore {
       delete existing.previewDataUrl;
       delete existing.binaryBase64;
       card.updatedAt = now;
-      this.save(snap);
+      saveUnderLock(this.vaultRoot, snap, this.loadedBaseline ?? undefined, publish);
+      this.loadedBaseline = null;
       return { action: 'updated' as const, cardId: card.id, file: existing };
     }
 
@@ -887,7 +1310,8 @@ export class VaultAgentCore {
     };
     card.data.files.unshift(created);
     card.updatedAt = now;
-    this.save(snap);
+    saveUnderLock(this.vaultRoot, snap, this.loadedBaseline ?? undefined, publish);
+    this.loadedBaseline = null;
     return { action: 'created' as const, cardId: card.id, file: created };
   }
 

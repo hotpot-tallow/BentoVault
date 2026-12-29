@@ -4,12 +4,7 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: '发布标签（留空则自动读取 package.json 版本，如 v0.1.0）'
-        required: false
-        default: ''
+  workflow_dispatch: {}
 
 permissions:
   contents: write
@@ -112,6 +107,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_TYPE: ${{ github.ref_type }}
         run: |
           mkdir -p release-artifacts/android
@@ -138,7 +134,7 @@ jobs:
             "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
             rm -f /tmp/release.keystore /tmp/aligned.apk
             echo "Signed and verified release APK with fixed PKCS12 keystore."
-          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "tag" ]; then
             echo "ERROR: Official tagged releases require ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS secrets so Android users can upgrade in-place." >&2
             exit 1
           else
@@ -163,7 +159,7 @@ jobs:
 
   publish-release:
     needs: [build-windows, build-linux, build-android]
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

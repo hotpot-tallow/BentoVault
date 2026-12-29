@@ -121,6 +121,8 @@ export interface VaultFileItem {
   previewDataUrl?: string;
   /** Optional base64 payload for browser-side office parsing (docx/xlsx) */
   binaryBase64?: string;
+  /** Transient hint telling Rust backend to copy real bytes from this existing disk path before overwriting it */
+  conflictSourceRelativePath?: string;
 }
 
 export interface FileVaultCardData {
@@ -323,6 +325,7 @@ export interface VaultService {
   ): Promise<VaultSnapshot>;
   loadSnapshot(): Promise<VaultSnapshot>;
   saveSnapshot(snapshot: VaultSnapshot): Promise<void>;
+  acknowledgeSnapshot?(snapshot: VaultSnapshot): Promise<void>;
   resetToDemo(): Promise<VaultSnapshot>;
   testWebDavConnection(webdav: WebDavConfig): Promise<WebDavTestResult>;
   scanExternalChanges(current: VaultSnapshot): Promise<ExternalScanResult | null>;

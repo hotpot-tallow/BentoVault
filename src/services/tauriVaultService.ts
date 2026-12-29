@@ -85,6 +85,10 @@ export class TauriVaultService implements VaultService {
     return this.enqueue(() => invoke<void>('save_vault_snapshot', { snapshot }));
   }
 
+  public async acknowledgeSnapshot(snapshot: VaultSnapshot): Promise<void> {
+    return this.enqueue(() => invoke<void>('acknowledge_vault_snapshot', { snapshot }));
+  }
+
   public async resetToDemo(): Promise<VaultSnapshot> {
     return this.enqueue(async () => {
       const seed = createSeedVault();

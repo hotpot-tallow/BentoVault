@@ -1,4 +1,4 @@
-import type { BentoCard, VaultSnapshot } from '@/types/vault';
+import type { BentoCard, VaultFileItem, VaultSnapshot } from '@/types/vault';
 
 export interface MergeResult {
   merged: VaultSnapshot;
@@ -75,6 +75,8 @@ export function mergeConcurrentLocalEdits(
 
     const rIdx = merged.cards.findIndex((c) => c.id === lc.id);
     const rc = rIdx >= 0 ? merged.cards[rIdx] : undefined;
+    if (!rc && lc.type === 'fileVault' && bc.type === 'fileVault' &&
+        withoutAccessStats(lc) === withoutAccessStats(bc)) continue;
     if (!rc || stableJson(rc) === stableJson(bc)) {
       // Untouched remotely -> apply local edits cleanly
       if (rIdx >= 0) merged.cards[rIdx] = structuredClone(lc);
@@ -96,7 +98,103 @@ export function mergeConcurrentLocalEdits(
     }
   }
 
-  return { merged, conflictCardIds };
+  // Ensure no surviving card is orphaned from a remotely deleted parent board (P0-D)
+  const mergedBoardIds = new Set(merged.boards.map((b) => b.id));
+  for (const card of merged.cards) {
+    if (!mergedBoardIds.has(card.boardId)) {
+      const restored =
+        localBoards.get(card.boardId) ?? baseBoards.get(card.boardId);
+      if (restored) {
+        merged.boards.push(structuredClone(restored));
+        mergedBoardIds.add(restored.id);
+      }
+    }
+  }
+  if (merged.boards.length > 0 && !mergedBoardIds.has(merged.activeBoardId)) {
+    merged.activeBoardId = merged.boards[0].id;
+  }
+
+  // Ensure vault-wide uniqueness of guide filePaths and fileVault relativePaths (P0-D)
+  const seenGuidePaths = new Set<string>();
+  const seenFilePaths = new Set<string>();
+  // A remote-only object's download key is its actual path on WebDAV.
+  // Reserve those paths before renaming any colliding local attachments.
+  const remoteOnlyPaths = new Set(merged.cards.flatMap(card =>
+    card.type === 'fileVault'
+      ? card.data.files.filter(f => f.syncState === 'remote-only').map(f => pathKey(f.relativePath))
+      : [],
+  ));
+  for (const card of merged.cards) {
+    if (card.type === 'guide') {
+      for (const g of card.data.guides) {
+        const norm = g.filePath.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+        if (seenGuidePaths.has(norm)) {
+          g.filePath = buildLocalConflictPath(g.filePath);
+          conflictCardIds.push(card.id);
+        }
+        seenGuidePaths.add(g.filePath.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase());
+      }
+    } else if (card.type === 'fileVault') {
+      for (const f of card.data.files) {
+        const norm = pathKey(f.relativePath);
+        if (seenFilePaths.has(norm) || (remoteOnlyPaths.has(norm) && f.syncState !== 'remote-only')) {
+          relocateConflictFile(f);
+          conflictCardIds.push(card.id);
+        }
+        seenFilePaths.add(pathKey(f.relativePath));
+      }
+    }
+  }
+
+  return { merged, conflictCardIds: Array.from(new Set(conflictCardIds)) };
+}
+
+function applyChangedCardMeta(base: BentoCard, local: BentoCard, out: BentoCard): void {
+  if (local.title !== base.title) out.title = local.title;
+  if (local.subtitle !== base.subtitle) out.subtitle = local.subtitle;
+  if (local.icon !== base.icon) out.icon = local.icon;
+  if (local.accent !== base.accent) out.accent = local.accent;
+  if (stableJson(local.tags) !== stableJson(base.tags)) out.tags = structuredClone(local.tags);
+  if (stableJson(local.desktopLayout) !== stableJson(base.desktopLayout)) {
+    out.desktopLayout = structuredClone(local.desktopLayout);
+  }
+  if (stableJson(local.mobileLayout) !== stableJson(base.mobileLayout)) {
+    out.mobileLayout = structuredClone(local.mobileLayout);
+  }
+}
+
+let conflictCopySeq = 0;
+
+function buildLocalConflictPath(relPath: string): string {
+  const ts = Date.now();
+  const seq = ++conflictCopySeq;
+  const dot = relPath.lastIndexOf('.');
+  const slash = relPath.lastIndexOf('/');
+  if (dot > slash && dot > 0) {
+    return `${relPath.slice(0, dot)}.conflict-remote-${ts}-${seq}${relPath.slice(dot)}`;
+  }
+  return `${relPath}.conflict-remote-${ts}-${seq}`;
+}
+
+function withoutAccessStats(value: BentoCard | VaultFileItem): string {
+  return JSON.stringify(value, (key, field) =>
+    key === 'openCount' || key === 'lastOpenedAt' ? undefined : field,
+  );
+}
+
+function pathKey(path: string): string {
+  return path.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+}
+
+function needsDiskCopy(file: VaultFileItem): boolean {
+  return file.syncState !== 'remote-only' &&
+    file.textContent == null && file.binaryBase64 == null && file.previewDataUrl == null;
+}
+
+function relocateConflictFile(file: VaultFileItem): void {
+  if (needsDiskCopy(file)) file.conflictSourceRelativePath ??= file.relativePath;
+  file.relativePath = buildLocalConflictPath(file.relativePath);
+  file.name = file.relativePath.split('/').pop() || file.name;
 }
 
 function mergeSameCard(
@@ -107,6 +205,10 @@ function mergeSameCard(
 ): BentoCard {
   if (base.type === 'guide' && local.type === 'guide' && remote.type === 'guide') {
     const out = structuredClone(remote);
+    applyChangedCardMeta(base, local, out);
+    if (local.data.activeGuideId !== base.data.activeGuideId) {
+      out.data.activeGuideId = local.data.activeGuideId;
+    }
     const baseMap = new Map(base.data.guides.map((g) => [g.id, g]));
     const localMap = new Map(local.data.guides.map((g) => [g.id, g]));
     const remoteMap = new Map(out.data.guides.map((g) => [g.id, g]));
@@ -114,16 +216,62 @@ function mergeSameCard(
     for (const lg of local.data.guides) {
       const bg = baseMap.get(lg.id);
       if (!bg) {
-        if (!remoteMap.has(lg.id)) out.data.guides.push(structuredClone(lg));
-      } else if (stableJson(lg) !== stableJson(bg)) {
-        const idx = out.data.guides.findIndex((g) => g.id === lg.id);
-        const rg = idx >= 0 ? out.data.guides[idx] : undefined;
-        if (rg && stableJson(rg) !== stableJson(bg) && stableJson(rg) !== stableJson(lg)) {
-          conflictCardIds.push(local.id);
+        if (!remoteMap.has(lg.id)) {
+          const added = structuredClone(lg);
+          const normPath = added.filePath.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+          if (
+            out.data.guides.some(
+              (existing) =>
+                existing.filePath.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() ===
+                normPath,
+            )
+          ) {
+            added.filePath = buildLocalConflictPath(added.filePath);
+            conflictCardIds.push(local.id);
+          }
+          out.data.guides.push(added);
         }
+        continue;
+      }
+      if (stableJson(lg) === stableJson(bg)) continue;
+
+      const idx = out.data.guides.findIndex((g) => g.id === lg.id);
+      const rg = idx >= 0 ? out.data.guides[idx] : undefined;
+      if (!rg || stableJson(rg) === stableJson(bg)) {
         if (idx >= 0) out.data.guides[idx] = structuredClone(lg);
         else out.data.guides.push(structuredClone(lg));
+        continue;
       }
+
+      // Field-level merge: metadata vs markdown body
+      const mergedGuide = structuredClone(rg);
+      if (lg.title !== bg.title) mergedGuide.title = lg.title;
+      if (lg.summary !== bg.summary) mergedGuide.summary = lg.summary;
+      if (stableJson(lg.tags) !== stableJson(bg.tags)) mergedGuide.tags = structuredClone(lg.tags);
+      if (stableJson(lg.linkedFiles) !== stableJson(bg.linkedFiles)) {
+        mergedGuide.linkedFiles = structuredClone(lg.linkedFiles);
+      }
+
+      const localBodyChanged = lg.markdown !== bg.markdown;
+      const remoteBodyChanged = rg.markdown !== bg.markdown;
+      if (localBodyChanged && !remoteBodyChanged) {
+        mergedGuide.markdown = lg.markdown;
+        mergedGuide.updatedAt = lg.updatedAt;
+      } else if (localBodyChanged && remoteBodyChanged && lg.markdown !== rg.markdown) {
+        // Persist BOTH bodies cleanly: keep local in primary, save remote as a visible conflict copy
+        mergedGuide.markdown = lg.markdown;
+        mergedGuide.updatedAt = lg.updatedAt;
+        const copyPath = buildLocalConflictPath(rg.filePath);
+        out.data.guides.push({
+          ...structuredClone(rg),
+          id: `${rg.id}-conflict-${Date.now()}-${conflictCopySeq}`,
+          title: `${rg.title}（远端同步冲突副本）`,
+          filePath: copyPath,
+          tags: Array.from(new Set([...rg.tags, '冲突副本', 'WebDAV'])),
+        });
+        conflictCardIds.push(local.id);
+      }
+      out.data.guides[idx] = mergedGuide;
     }
     for (const bg of base.data.guides) {
       if (!localMap.has(bg.id)) {
@@ -138,6 +286,10 @@ function mergeSameCard(
 
   if (base.type === 'fileVault' && local.type === 'fileVault' && remote.type === 'fileVault') {
     const out = structuredClone(remote);
+    applyChangedCardMeta(base, local, out);
+    if (local.data.sortMode !== base.data.sortMode) {
+      out.data.sortMode = local.data.sortMode;
+    }
     const baseMap = new Map(base.data.files.map((f) => [f.id, f]));
     const localMap = new Map(local.data.files.map((f) => [f.id, f]));
     const remoteMap = new Map(out.data.files.map((f) => [f.id, f]));
@@ -145,16 +297,96 @@ function mergeSameCard(
     for (const lf of local.data.files) {
       const bf = baseMap.get(lf.id);
       if (!bf) {
-        if (!remoteMap.has(lf.id)) out.data.files.push(structuredClone(lf));
-      } else if (stableJson(lf) !== stableJson(bf)) {
-        const idx = out.data.files.findIndex((f) => f.id === lf.id);
-        const rf = idx >= 0 ? out.data.files[idx] : undefined;
-        if (rf && stableJson(rf) !== stableJson(bf) && stableJson(rf) !== stableJson(lf)) {
-          conflictCardIds.push(local.id);
+        if (!remoteMap.has(lf.id)) {
+          out.data.files.push(structuredClone(lf));
         }
+        continue;
+      }
+      if (stableJson(lf) === stableJson(bf)) continue;
+
+      const idx = out.data.files.findIndex((f) => f.id === lf.id);
+      const rf = idx >= 0 ? out.data.files[idx] : undefined;
+      if (!rf && withoutAccessStats(lf) === withoutAccessStats(bf)) continue;
+      if (!rf || stableJson(rf) === stableJson(bf)) {
         if (idx >= 0) out.data.files[idx] = structuredClone(lf);
         else out.data.files.push(structuredClone(lf));
+        continue;
       }
+
+      // Field-level merge: separate access/display metadata from actual file body (`textContent` etc.)
+      // so merely opening a file during sync (updating openCount/lastOpenedAt) NEVER overwrites remote body!
+      const mergedFile = structuredClone(rf);
+      if (lf.note !== bf.note) mergedFile.note = lf.note;
+      if (lf.pinnedTop !== bf.pinnedTop) mergedFile.pinnedTop = lf.pinnedTop;
+      if (lf.pinnedOffline !== bf.pinnedOffline) mergedFile.pinnedOffline = lf.pinnedOffline;
+      if (stableJson(lf.tags) !== stableJson(bf.tags)) mergedFile.tags = structuredClone(lf.tags);
+      if ((lf.openCount ?? 0) !== (bf.openCount ?? 0)) {
+        const delta = Math.max(0, (lf.openCount ?? 0) - (bf.openCount ?? 0));
+        mergedFile.openCount = Math.max(lf.openCount ?? 0, (rf.openCount ?? 0) + delta);
+      }
+      if (lf.lastOpenedAt !== bf.lastOpenedAt && lf.lastOpenedAt) {
+        mergedFile.lastOpenedAt =
+          !rf.lastOpenedAt || lf.lastOpenedAt > rf.lastOpenedAt ? lf.lastOpenedAt : rf.lastOpenedAt;
+      }
+
+      const localBodyChanged =
+        lf.textContent !== bf.textContent ||
+        lf.binaryBase64 !== bf.binaryBase64 ||
+        lf.previewDataUrl !== bf.previewDataUrl;
+      const remoteBodyChanged =
+        rf.textContent !== bf.textContent ||
+        rf.binaryBase64 !== bf.binaryBase64 ||
+        rf.previewDataUrl !== bf.previewDataUrl ||
+        rf.sizeBytes !== bf.sizeBytes;
+
+      if (localBodyChanged && !remoteBodyChanged) {
+        mergedFile.textContent = lf.textContent;
+        mergedFile.binaryBase64 = lf.binaryBase64;
+        mergedFile.previewDataUrl = lf.previewDataUrl;
+        mergedFile.sizeBytes = lf.sizeBytes;
+        mergedFile.syncState = lf.syncState;
+        mergedFile.updatedAt = lf.updatedAt;
+      } else if (
+        localBodyChanged &&
+        remoteBodyChanged &&
+        (lf.textContent !== rf.textContent || lf.binaryBase64 !== rf.binaryBase64 ||
+          lf.previewDataUrl !== rf.previewDataUrl)
+      ) {
+        if (rf.syncState === 'remote-only') {
+          // The cloud object cannot be renamed until downloaded. Keep its real
+          // path and write the local edit as a separately addressable copy.
+          const localCopy = structuredClone(lf);
+          relocateConflictFile(localCopy);
+          localCopy.id = `${lf.id}-conflict-${Date.now()}-${conflictCopySeq}`;
+          localCopy.tags = Array.from(new Set([...lf.tags, '冲突副本']));
+          out.data.files.push(localCopy);
+          out.data.files[idx] = mergedFile;
+          conflictCardIds.push(local.id);
+          continue;
+        }
+        // Both sides changed file body -> keep local primary AND persist remote body as conflict copy
+        mergedFile.textContent = lf.textContent;
+        mergedFile.binaryBase64 = lf.binaryBase64;
+        mergedFile.previewDataUrl = lf.previewDataUrl;
+        mergedFile.sizeBytes = lf.sizeBytes;
+        mergedFile.syncState = lf.syncState;
+        mergedFile.updatedAt = lf.updatedAt;
+        const copyPath = buildLocalConflictPath(rf.relativePath);
+        const copyName = copyPath.split('/').pop() || rf.name;
+        const remoteNeedsDiskCopy = needsDiskCopy(rf);
+        out.data.files.push({
+          ...structuredClone(rf),
+          id: `${rf.id}-conflict-${Date.now()}-${conflictCopySeq}`,
+          name: copyName,
+          relativePath: copyPath,
+          note: `同步期间并发修改保留的远端副本（原文件 ${rf.name}）`,
+          tags: Array.from(new Set([...rf.tags, '冲突副本', 'WebDAV'])),
+          syncState: 'synced',
+          ...(remoteNeedsDiskCopy ? { conflictSourceRelativePath: rf.relativePath } : {}),
+        });
+        conflictCardIds.push(local.id);
+      }
+      out.data.files[idx] = mergedFile;
     }
     for (const bf of base.data.files) {
       if (!localMap.has(bf.id)) {
@@ -167,8 +399,94 @@ function mergeSameCard(
     return out;
   }
 
+  if (base.type === 'cheatsheet' && local.type === 'cheatsheet' && remote.type === 'cheatsheet') {
+    const out = structuredClone(remote);
+    applyChangedCardMeta(base, local, out);
+    if (stableJson(local.data) === stableJson(base.data)) {
+      return out;
+    }
+    if (local.data.viewMode !== base.data.viewMode) out.data.viewMode = local.data.viewMode;
+    if (stableJson(local.data.columns) !== stableJson(base.data.columns)) {
+      out.data.columns = structuredClone(local.data.columns);
+    }
+    const baseRows = new Map(base.data.rows.map((r) => [r.id, r]));
+    const localRows = new Map(local.data.rows.map((r) => [r.id, r]));
+    const remoteRows = new Map(out.data.rows.map((r) => [r.id, r]));
+    for (const lr of local.data.rows) {
+      const br = baseRows.get(lr.id);
+      if (br && stableJson(lr) === stableJson(br)) continue;
+      const idx = out.data.rows.findIndex((r) => r.id === lr.id);
+      const rr = idx >= 0 ? out.data.rows[idx] : undefined;
+      if (!rr || (br && stableJson(rr) === stableJson(br))) {
+        if (idx >= 0) out.data.rows[idx] = structuredClone(lr);
+        else out.data.rows.push(structuredClone(lr));
+      } else if (stableJson(rr) !== stableJson(lr)) {
+        // Keep local row and preserve remote row as a visible conflict row
+        out.data.rows[idx] = structuredClone(lr);
+        out.data.rows.push({
+          ...structuredClone(rr),
+          id: `${rr.id}-conflict-${Date.now()}-${++conflictCopySeq}`,
+        });
+        conflictCardIds.push(local.id);
+      }
+    }
+    for (const br of base.data.rows) {
+      if (!localRows.has(br.id)) {
+        const rr = remoteRows.get(br.id);
+        if (rr && stableJson(rr) === stableJson(br)) {
+          out.data.rows = out.data.rows.filter((r) => r.id !== br.id);
+        }
+      }
+    }
+    return out;
+  }
+
+  if (base.type === 'shortcuts' && local.type === 'shortcuts' && remote.type === 'shortcuts') {
+    const out = structuredClone(remote);
+    applyChangedCardMeta(base, local, out);
+    if (stableJson(local.data) === stableJson(base.data)) {
+      return out;
+    }
+    const baseItems = new Map(base.data.items.map((i) => [i.id, i]));
+    const localItems = new Map(local.data.items.map((i) => [i.id, i]));
+    const remoteItems = new Map(out.data.items.map((i) => [i.id, i]));
+    for (const li of local.data.items) {
+      const bi = baseItems.get(li.id);
+      if (!bi) {
+        if (!remoteItems.has(li.id)) out.data.items.push(structuredClone(li));
+        continue;
+      }
+      if (stableJson(li) === stableJson(bi)) continue;
+      const idx = out.data.items.findIndex((i) => i.id === li.id);
+      const ri = idx >= 0 ? out.data.items[idx] : undefined;
+      if (!ri || stableJson(ri) === stableJson(bi)) {
+        if (idx >= 0) out.data.items[idx] = structuredClone(li);
+        else out.data.items.push(structuredClone(li));
+      } else if (stableJson(ri) !== stableJson(li)) {
+        out.data.items[idx] = structuredClone(li);
+        out.data.items.push({
+          ...structuredClone(ri),
+          id: `${ri.id}-conflict-${Date.now()}-${++conflictCopySeq}`,
+          label: `${ri.label}（远端副本）`,
+        });
+        conflictCardIds.push(local.id);
+      }
+    }
+    for (const bi of base.data.items) {
+      if (!localItems.has(bi.id)) {
+        const ri = remoteItems.get(bi.id);
+        if (ri && stableJson(ri) === stableJson(bi)) {
+          out.data.items = out.data.items.filter((i) => i.id !== bi.id);
+        }
+      }
+    }
+    return out;
+  }
+
+  const out = structuredClone(remote);
+  applyChangedCardMeta(base, local, out);
   conflictCardIds.push(local.id);
-  return structuredClone(local);
+  return out;
 }
 
 /**
@@ -187,11 +505,19 @@ export class SnapshotSaveController {
   private epoch = 0;
   private syncInFlight = false;
   private activeSavePromise: Promise<void> | null = null;
+  private pendingAckSnapshot: VaultSnapshot | null = null;
+  private activeAckPromise: Promise<void> | null = null;
+  private deferredRemotePull: {
+    baseSnapshot: VaultSnapshot;
+    baseRev: number;
+    remoteSnapshot: VaultSnapshot;
+  } | null = null;
 
   constructor(
     initial: VaultSnapshot,
     private readonly saveFn: (snapshot: VaultSnapshot) => Promise<void>,
     private readonly onErrorChange: (error: string | null) => void,
+    private readonly acknowledgeFn?: (snapshot: VaultSnapshot) => Promise<void>,
   ) {
     this.latestSnapshot = initial;
   }
@@ -216,11 +542,18 @@ export class SnapshotSaveController {
     return this.syncInFlight;
   }
 
+  public hasDeferredRemotePull(): boolean {
+    return this.deferredRemotePull !== null;
+  }
+
   public canAcceptExternalDiskReload(): boolean {
     return (
       !this.syncInFlight &&
       this.activeSavePromise === null &&
+      this.activeAckPromise === null &&
+      this.pendingAckSnapshot === null &&
       this.lastError === null &&
+      this.deferredRemotePull === null &&
       this.revision === this.persistedRev
     );
   }
@@ -228,7 +561,9 @@ export class SnapshotSaveController {
   public hasUnsavedChangesOrError(): boolean {
     return (
       this.activeSavePromise !== null ||
+      this.pendingAckSnapshot !== null ||
       this.lastError !== null ||
+      this.deferredRemotePull !== null ||
       this.revision > this.persistedRev
     );
   }
@@ -240,27 +575,63 @@ export class SnapshotSaveController {
     this.persistedRev = 0;
     this.syncInFlight = false;
     this.activeSavePromise = null;
+    this.pendingAckSnapshot = null;
+    this.activeAckPromise = null;
+    this.deferredRemotePull = null;
     this.setError(null);
   }
 
-  public acceptDiskSnapshot(snapshot: VaultSnapshot): void {
+  public updateSyncStatusOnly(status: VaultSnapshot['syncStatus']): VaultSnapshot {
+    const next = { ...this.latestSnapshot, syncStatus: status };
+    this.latestSnapshot = next;
+    return next;
+  }
+
+  public acceptDiskSnapshot(
+    snapshot: VaultSnapshot,
+    guard?: { expectedRev?: number; expectedRoot?: string; editorDirty?: boolean },
+  ): boolean {
+    if (guard?.editorDirty || !this.canAcceptExternalDiskReload()) {
+      return false;
+    }
+    if (guard?.expectedRev !== undefined && this.revision !== guard.expectedRev) {
+      return false;
+    }
+    if (
+      guard?.expectedRoot !== undefined &&
+      this.latestSnapshot.vaultRootPath !== guard.expectedRoot
+    ) {
+      return false;
+    }
     this.latestSnapshot = snapshot;
     this.persistedRev = this.revision;
     this.setError(null);
+    this.scheduleAcknowledge(snapshot);
+    return true;
   }
 
   public noteUserEdit(snapshot: VaultSnapshot): number {
     this.latestSnapshot = snapshot;
     this.revision += 1;
-    if (!this.syncInFlight) {
+    if (!this.syncInFlight && this.deferredRemotePull === null) {
       void this.ensureSaveLoop();
     }
     return this.revision;
   }
 
   public async beginSync(): Promise<{ baseSnapshot: VaultSnapshot; baseRev: number }> {
+    if (this.deferredRemotePull !== null) {
+      throw new Error('存在尚未合并的暂缓远端更新，请先保存或关闭当前编辑器后再同步');
+    }
     this.syncInFlight = true;
-    // Wait for any already-running save iteration to finish cleanly before starting WebDAV sync
+    // Wait for any already-running ack/save iteration to finish cleanly before starting WebDAV sync
+    if (this.activeAckPromise || this.pendingAckSnapshot) {
+      await this.flushPendingAck();
+      if (this.pendingAckSnapshot) {
+        this.syncInFlight = false;
+        throw new Error(this.lastError ?? '无法确认本地仓库基线');
+      }
+    }
     if (this.activeSavePromise) {
       await this.activeSavePromise;
     }
@@ -275,17 +646,24 @@ export class SnapshotSaveController {
     baseSnapshot: VaultSnapshot,
     baseRev: number,
     remoteSnapshot: VaultSnapshot | null,
-    _editorDirty: boolean,
-  ): { nextSnapshot: VaultSnapshot | null; mergedConflictCards: string[] } {
+    editorDirty: boolean,
+  ): { nextSnapshot: VaultSnapshot | null; mergedConflictCards: string[]; deferred: boolean } {
     this.syncInFlight = false;
     let nextSnapshot: VaultSnapshot | null = null;
     let mergedConflictCards: string[] = [];
 
     if (pulled && remoteSnapshot) {
+      if (editorDirty) {
+        // Protect in-progress editor draft: defer applying remote snapshot until editor is clean;
+        // ordinary saves/retries/syncs remain blocked while deferredRemotePull is active.
+        this.deferredRemotePull = { baseSnapshot, baseRev, remoteSnapshot };
+        return { nextSnapshot: null, mergedConflictCards: [], deferred: true };
+      }
       if (this.revision === baseRev && this.lastError === null) {
         this.latestSnapshot = remoteSnapshot;
         this.persistedRev = this.revision;
         nextSnapshot = remoteSnapshot;
+        this.scheduleAcknowledge(remoteSnapshot);
       } else {
         const mergedRes = mergeConcurrentLocalEdits(
           baseSnapshot,
@@ -296,23 +674,57 @@ export class SnapshotSaveController {
         this.latestSnapshot = mergedRes.merged;
         this.revision += 1;
         nextSnapshot = mergedRes.merged;
+        this.scheduleAcknowledge(remoteSnapshot);
         void this.ensureSaveLoop();
       }
-    } else if (this.revision > this.persistedRev) {
+    } else if (this.revision > this.persistedRev && this.deferredRemotePull === null) {
       void this.ensureSaveLoop();
     }
 
-    return { nextSnapshot, mergedConflictCards };
+    return { nextSnapshot, mergedConflictCards, deferred: false };
+  }
+
+  public applyDeferredRemotePull(editorDirty: boolean): {
+    nextSnapshot: VaultSnapshot | null;
+    mergedConflictCards: string[];
+  } {
+    if (editorDirty || this.syncInFlight || !this.deferredRemotePull) {
+      return { nextSnapshot: null, mergedConflictCards: [] };
+    }
+    const pending = this.deferredRemotePull;
+    this.deferredRemotePull = null;
+    if (this.revision === pending.baseRev && this.lastError === null) {
+      this.latestSnapshot = pending.remoteSnapshot;
+      this.persistedRev = this.revision;
+      this.scheduleAcknowledge(pending.remoteSnapshot);
+      return { nextSnapshot: pending.remoteSnapshot, mergedConflictCards: [] };
+    }
+    const mergedRes = mergeConcurrentLocalEdits(
+      pending.baseSnapshot,
+      this.latestSnapshot,
+      pending.remoteSnapshot,
+    );
+    this.latestSnapshot = mergedRes.merged;
+    this.revision += 1;
+    this.scheduleAcknowledge(pending.remoteSnapshot);
+    void this.ensureSaveLoop();
+    return {
+      nextSnapshot: mergedRes.merged,
+      mergedConflictCards: mergedRes.conflictCardIds,
+    };
   }
 
   public abortSync(): void {
     this.syncInFlight = false;
-    if (this.revision > this.persistedRev) {
+    if (this.revision > this.persistedRev && this.deferredRemotePull === null) {
       void this.ensureSaveLoop();
     }
   }
 
   public async retryLatestSave(): Promise<boolean> {
+    if (this.syncInFlight || this.deferredRemotePull !== null) {
+      return false;
+    }
     if (this.activeSavePromise) {
       await this.activeSavePromise;
     }
@@ -323,14 +735,63 @@ export class SnapshotSaveController {
     return this.lastError === null && this.revision === this.persistedRev;
   }
 
-  public async flushBeforeExit(): Promise<boolean> {
+  public async flushBeforeExit(editorDirty = false): Promise<boolean> {
+    if (editorDirty || this.deferredRemotePull !== null) {
+      return false;
+    }
+    if (this.activeAckPromise) {
+      await this.activeAckPromise;
+    }
     if (this.activeSavePromise) {
       await this.activeSavePromise;
     }
     if (this.revision > this.persistedRev && !this.syncInFlight) {
       await this.ensureSaveLoop(true);
     }
-    return this.lastError === null && this.revision === this.persistedRev;
+    return (
+      this.lastError === null &&
+      this.deferredRemotePull === null &&
+      this.revision === this.persistedRev
+    );
+  }
+
+  private scheduleAcknowledge(snapshot: VaultSnapshot): void {
+    if (!this.acknowledgeFn) return;
+    this.pendingAckSnapshot = snapshot;
+    void this.flushPendingAck();
+  }
+
+  private flushPendingAck(): Promise<void> {
+    if (!this.acknowledgeFn) {
+      this.pendingAckSnapshot = null;
+      return Promise.resolve();
+    }
+    if (this.activeAckPromise) return this.activeAckPromise;
+    if (!this.pendingAckSnapshot) return Promise.resolve();
+
+    const startEpoch = this.epoch;
+    const ackFn = this.acknowledgeFn;
+    const loop = (async () => {
+      while (this.epoch === startEpoch && this.pendingAckSnapshot) {
+        const snap = this.pendingAckSnapshot;
+        this.pendingAckSnapshot = null;
+        try {
+          await ackFn(snap);
+        } catch (err) {
+          if (this.epoch !== startEpoch) return;
+          this.pendingAckSnapshot ??= snap;
+          this.setError('无法确认仓库基线，请重试。' + String(err));
+          return;
+        }
+      }
+    })();
+    const tracked = loop.finally(() => {
+      if (this.activeAckPromise === tracked) {
+        this.activeAckPromise = null;
+      }
+    });
+    this.activeAckPromise = tracked;
+    return tracked;
   }
 
   private setError(err: string | null): void {
@@ -342,15 +803,20 @@ export class SnapshotSaveController {
 
   private ensureSaveLoop(forceRetry = false): Promise<void> {
     if (this.activeSavePromise) return this.activeSavePromise;
-    if (this.syncInFlight) return Promise.resolve();
+    if (this.syncInFlight || this.deferredRemotePull !== null) return Promise.resolve();
     if (!forceRetry && this.revision === this.persistedRev) return Promise.resolve();
 
     const startEpoch = this.epoch;
     const loop = (async () => {
+      if (this.activeAckPromise || this.pendingAckSnapshot) {
+        await this.flushPendingAck();
+        if (this.pendingAckSnapshot) return;
+      }
       let attemptForce = forceRetry;
       while (
         this.epoch === startEpoch &&
         !this.syncInFlight &&
+        this.deferredRemotePull === null &&
         (this.revision > this.persistedRev || attemptForce)
       ) {
         attemptForce = false;

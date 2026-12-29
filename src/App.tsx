@@ -287,6 +287,7 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
   const [edit, setEdit] = useState(false);
   const [busy, setBusy] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
+  const [deferredPullTick, setDeferredPullTick] = useState(0);
   const [toast, setToast] = useState('');
   const lastSyncedWebdavRef = useRef(JSON.stringify(initial.webdav));
   const lastUserPushRevRef = useRef(0);
@@ -305,6 +306,9 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
       initial,
       (snap) => vaultService.saveSnapshot(snap),
       (err) => setStorageError(err),
+      vaultService.acknowledgeSnapshot
+        ? (snap) => vaultService.acknowledgeSnapshot!(snap)
+        : undefined,
     );
   }
 
@@ -317,12 +321,35 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
     setVaultRaw(next);
   }, []);
 
-  const applyExternalSnapshot = useCallback((next: VaultSnapshot) => {
+  const canAcceptExternalReload = useCallback(() => {
     const ctrl = controllerRef.current!;
-    ctrl.acceptDiskSnapshot(next);
-    lastSyncedWebdavRef.current = JSON.stringify(next.webdav);
-    setVaultRaw(next);
+    return ctrl.canAcceptExternalDiskReload() && !document.querySelector('[data-dirty="true"]');
   }, []);
+
+  const captureExternalGuard = useCallback(() => {
+    const ctrl = controllerRef.current!;
+    if (!ctrl.canAcceptExternalDiskReload() || document.querySelector('[data-dirty="true"]')) {
+      return null;
+    }
+    return { rev: ctrl.getRevision(), root: ctrl.getLatestSnapshot().vaultRootPath };
+  }, []);
+
+  const applyExternalSnapshot = useCallback(
+    (next: VaultSnapshot, guard?: { rev: number; root: string }): boolean => {
+      const ctrl = controllerRef.current!;
+      const editorDirty = Boolean(document.querySelector('[data-dirty="true"]'));
+      const ok = ctrl.acceptDiskSnapshot(next, {
+        expectedRev: guard?.rev,
+        expectedRoot: guard?.root,
+        editorDirty,
+      });
+      if (!ok) return false;
+      lastSyncedWebdavRef.current = JSON.stringify(next.webdav);
+      setVaultRaw(next);
+      return true;
+    },
+    [],
+  );
 
   const syncId = useRef(0);
   const replaceVault = useCallback((next: VaultSnapshot) => {
@@ -337,14 +364,10 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
     setVaultRaw(next);
   }, []);
 
-  const canAcceptExternalReload = useCallback(() => {
-    const ctrl = controllerRef.current!;
-    return ctrl.canAcceptExternalDiskReload() && !document.querySelector('[data-dirty="true"]');
-  }, []);
-
   const ensurePersistedBeforeUpdate = useCallback(async () => {
     const ctrl = controllerRef.current!;
-    return ctrl.flushBeforeExit();
+    const editorDirty = Boolean(document.querySelector('[data-dirty="true"]'));
+    return ctrl.flushBeforeExit(editorDirty);
   }, []);
 
   const narrow = useMedia('(max-width: 767px)');
@@ -364,15 +387,17 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
         }
         return;
       }
-      if (ctrl.isSyncInFlight()) return;
-      const id = ++syncId.current;
-      setBusy(true);
-      const { baseSnapshot, baseRev } = await ctrl.beginSync();
-      if (id !== syncId.current) {
-        ctrl.abortSync();
+      if (ctrl.isSyncInFlight() || ctrl.hasDeferredRemotePull()) {
+        if (manual && ctrl.hasDeferredRemotePull()) {
+          notify('当前存在待合并的远端更新，请先保存或关闭编辑器后再同步');
+        }
         return;
       }
+      const id = ++syncId.current;
+      setBusy(true);
       try {
+        const { baseSnapshot, baseRev } = await ctrl.beginSync();
+        if (id !== syncId.current) return;
         const res = await vaultService.syncAndReload(baseSnapshot);
         if (id !== syncId.current) {
           ctrl.abortSync();
@@ -380,27 +405,27 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
         }
         const pulled = res.downloaded > 0 || res.deletedLocal > 0 || res.remoteOnlyIndexed > 0;
         const editorDirty = Boolean(document.querySelector('[data-dirty="true"]'));
-        const { nextSnapshot, mergedConflictCards } = ctrl.endSync(
+        const { nextSnapshot, mergedConflictCards, deferred } = ctrl.endSync(
           pulled,
           baseSnapshot,
           baseRev,
           pulled ? { ...res.snapshot, syncStatus: res.status } : null,
           editorDirty,
         );
-        if (nextSnapshot) {
+        if (deferred) {
+          setDeferredPullTick((t) => t + 1);
+          notify('同步已拉取远端更新，为保护当前编辑草稿暂缓刷新，保存或关闭编辑器后将自动合并');
+        } else if (nextSnapshot) {
           lastSyncedWebdavRef.current = JSON.stringify(nextSnapshot.webdav);
           setVaultRaw(nextSnapshot);
           if (mergedConflictCards.length > 0) {
-            notify('同步期间有同模块并行修改，已保留本地编辑，将在下次同步生成冲突副本');
+            notify('同步期间检测到同条目并行修改，已保留本地正文并将远端内容另存为冲突副本');
           } else if (ctrl.getRevision() > baseRev) {
             notify('同步期间的本地修改已与远端更新安全合并');
           }
         } else {
-          const latestSnap = ctrl.getLatestSnapshot();
-          const withStatus = { ...latestSnap, syncStatus: res.status };
-          if (ctrl.getRevision() === ctrl.getPersistedRevision() && !ctrl.getLastError()) {
-            ctrl.acceptDiskSnapshot(withStatus);
-          }
+          // Upload-only sync (`pulled === false`): update syncStatus ONLY without advancing disk baseline!
+          const withStatus = ctrl.updateSyncStatusOnly(res.status);
           setVaultRaw(withStatus);
         }
         if (manual) {
@@ -443,11 +468,8 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
         if (
           res &&
           res.changedFiles.length > 0 &&
-          ctrl.getRevision() === baseRev &&
-          ctrl.getLatestSnapshot().vaultRootPath === baseRoot &&
-          canAcceptExternalReload()
+          applyExternalSnapshot(res.snapshot, { rev: baseRev, root: baseRoot })
         ) {
-          applyExternalSnapshot(res.snapshot);
           notify(`检测到 ${res.changedFiles.length} 个外部文件更新，已自动刷新`);
         }
       } catch {
@@ -514,6 +536,37 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
       notify('本地仓库已重新保存');
     }
   }, [notify]);
+  const tryFlushDeferredPull = useCallback(() => {
+    const ctrl = controllerRef.current!;
+    if (!ctrl.hasDeferredRemotePull()) return;
+    if (document.querySelector('[data-dirty="true"]')) return;
+    const { nextSnapshot, mergedConflictCards } = ctrl.applyDeferredRemotePull(false);
+    if (nextSnapshot) {
+      lastSyncedWebdavRef.current = JSON.stringify(nextSnapshot.webdav);
+      setVaultRaw(nextSnapshot);
+      notify(
+        mergedConflictCards.length > 0
+          ? '已应用暂缓的远端同步更新，并将冲突正文另存为副本'
+          : '已自动合并应用刚才暂缓的远端同步更新',
+      );
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    tryFlushDeferredPull();
+    const ctrl = controllerRef.current!;
+    if (!ctrl.hasDeferredRemotePull()) return;
+    const observer = new MutationObserver(() => {
+      tryFlushDeferredPull();
+    });
+    observer.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-dirty'],
+    });
+    return () => observer.disconnect();
+  }, [page, vault, deferredPullTick, tryFlushDeferredPull]);
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
   }, [dark]);
@@ -579,6 +632,7 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
         vault,
         change,
         applyExternalSnapshot,
+        captureExternalGuard,
         replaceVault,
         canAcceptExternalReload,
         ensurePersistedBeforeUpdate,

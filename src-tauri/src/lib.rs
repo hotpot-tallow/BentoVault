@@ -135,8 +135,7 @@ async fn init_vault_folder(
             let mut snap = seed_snapshot.ok_or("缺少初始化仓库数据")?;
             snap.vault_root_path = folder_path;
             snap.webdav = target_webdav;
-            storage::clear_known_state(&root);
-            storage::save_vault_to_disk(&root, &snap)?;
+            storage::initialize_vault_on_disk(&root, &snap)?;
             storage::load_vault_from_disk(&root, &next_cfg)?
         }
     };
@@ -173,6 +172,18 @@ fn save_vault_snapshot(app: AppHandle, snapshot: VaultSnapshot) -> Result<(), St
     storage::save_vault_to_disk(&root, &snapshot)?;
     storage::set_webdav_for_vault(&mut device_cfg, &root, snapshot.webdav.clone());
     storage::save_device_config(&cfg_dir, &device_cfg)
+}
+
+#[tauri::command]
+fn acknowledge_vault_snapshot(app: AppHandle, snapshot: VaultSnapshot) -> Result<(), String> {
+    let (root, _) = active_vault_root(&app)?;
+    if !snapshot.vault_root_path.trim().is_empty()
+        && !storage::same_local_path(&root, Path::new(&snapshot.vault_root_path))
+    {
+        return Err("待确认快照与当前活动仓库不一致，请重新加载仓库".into());
+    }
+    storage::acknowledge_frontend_snapshot(&root, &snapshot);
+    Ok(())
 }
 
 #[tauri::command]
@@ -292,6 +303,9 @@ async fn resolve_sync_conflict_cmd(
     strategy: String,
 ) -> Result<VaultSnapshot, String> {
     let (root, device_cfg) = active_vault_root(&app)?;
+    if !storage::same_local_path(&root, Path::new(&snapshot.vault_root_path)) {
+        return Err("冲突快照与当前活动仓库不一致，请重新加载仓库".into());
+    }
     webdav::resolve_conflict_on_disk(&root, &snapshot, &device_cfg, &conflict_id, &strategy).await
 }
 
@@ -356,6 +370,7 @@ pub fn run() {
             init_vault_folder,
             load_vault_snapshot,
             save_vault_snapshot,
+            acknowledge_vault_snapshot,
             save_device_webdav,
             import_vault_files_native,
             copy_vault_files_native,

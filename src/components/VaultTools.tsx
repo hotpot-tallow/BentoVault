@@ -146,6 +146,7 @@ export function Settings() {
     open,
     change,
     applyExternalSnapshot,
+    captureExternalGuard,
     replaceVault,
     canAcceptExternalReload,
     platform,
@@ -217,16 +218,20 @@ export function Settings() {
     }
   }
   async function manualScan() {
-    if (!canAcceptExternalReload()) {
+    const guard = captureExternalGuard();
+    if (!guard) {
       notify('当前存在未保存或保存失败的改动，已跳过外部扫描以避免覆盖本地内容');
       return;
     }
     setScanning(true);
     try {
       const res = await vaultService.scanExternalChanges(vault);
-      if (res && res.changedFiles.length > 0 && canAcceptExternalReload()) {
-        applyExternalSnapshot(res.snapshot);
-        notify(`已检测到 ${res.changedFiles.length} 个本地外部修改并刷新`);
+      if (res && res.changedFiles.length > 0) {
+        if (applyExternalSnapshot(res.snapshot, guard)) {
+          notify(`已检测到 ${res.changedFiles.length} 个本地外部修改并刷新`);
+        } else {
+          notify('扫描期间检测到本地有新的编辑或保存异常，已保留当前界面状态');
+        }
       } else {
         notify('本地文件与当前界面一致，无外部改动');
       }
@@ -480,7 +485,7 @@ export function Settings() {
 }
 
 export function Conflicts() {
-  const { vault, applyExternalSnapshot, open, notify } = useVault();
+  const { vault, applyExternalSnapshot, captureExternalGuard, open, notify } = useVault();
   const conflicts = vault.syncStatus.conflicts;
   const [id, setId] = useState(conflicts[0]?.id);
   const [busy, setBusy] = useState(false);
@@ -492,10 +497,19 @@ export function Conflicts() {
       </Modal>
     );
   async function resolve(strategy: 'keep-local' | 'keep-remote' | 'keep-both') {
+    const guard = captureExternalGuard();
+    if (!guard) {
+      notify('当前存在未保存或保存失败的改动，请先保存后再处理同步冲突');
+      return;
+    }
     setBusy(true);
     try {
       const next = await vaultService.resolveConflict(vault, c.id, strategy);
-      applyExternalSnapshot(next);
+      const applied = applyExternalSnapshot(next, guard);
+      if (!applied) {
+        notify('处理冲突期间检测到本地有新改动或仓库已切换，已保留当前界面状态');
+        return;
+      }
       if (!next.syncStatus.conflicts.length) open(null);
       notify(next.syncStatus.message);
     } catch (e) {

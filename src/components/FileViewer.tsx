@@ -349,6 +349,10 @@ function Viewer({
   }
 
   async function cache(pin = false) {
+    if (!vault.webdav.enabled) {
+      notify('WebDAV 已暂停，请启用并完成同步后再下载');
+      return;
+    }
     setBusy(true);
     try {
       const result = await vaultService.downloadRemoteFile(draft);
@@ -496,8 +500,8 @@ function Viewer({
               {busy ? (
                 <progress />
               ) : (
-                <button className="btn primary" onClick={() => cache()}>
-                  按需从 WebDAV 下载缓存
+                <button className="btn primary" disabled={!vault.webdav.enabled} onClick={() => cache()}>
+                  {vault.webdav.enabled ? '按需从 WebDAV 下载缓存' : '请先启用 WebDAV 同步'}
                 </button>
               )}
             </div>

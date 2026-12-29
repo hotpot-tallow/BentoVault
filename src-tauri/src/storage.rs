@@ -1,6 +1,7 @@
 use crate::models::{
-    BentoCard, BoardDiskFile, DeviceConfig, ExternalScanResult, FolderInspection, SyncManifest,
-    SyncStatus, TableDiskFile, VaultFileItem, VaultMetaDisk, VaultSnapshot, WebDavConfig,
+    BentoCard, BoardDiskFile, DeviceConfig, ExternalScanResult, FolderInspection, GuideItem,
+    SyncManifest, SyncStatus, TableDiskFile, VaultFileItem, VaultMetaDisk, VaultSnapshot,
+    WebDavConfig,
 };
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -30,7 +31,16 @@ struct VaultKnownState {
     files: HashSet<String>,
     guide_ids: HashSet<String>,
     file_ids: HashSet<String>,
+    shortcut_ids: HashSet<String>,
+    guide_meta: HashMap<String, GuideItem>,
+    file_meta: HashMap<String, VaultFileItem>,
     card_ids: HashSet<String>,
+    /// Last content SHA-256 acknowledged by the desktop frontend for each plaintext file.
+    /// Prevents a stale desktop snapshot from overwriting external Agent/VS Code edits on untouched files.
+    file_hashes: HashMap<String, String>,
+    /// Last structured cheatsheet contents acknowledged by the desktop frontend, enabling
+    /// 3-way row-level merging when Desktop and Agent concurrently edit the same table.
+    table_baselines: HashMap<String, TableDiskFile>,
 }
 
 fn lock_disk_io() -> std::sync::MutexGuard<'static, ()> {
@@ -38,6 +48,32 @@ fn lock_disk_io() -> std::sync::MutexGuard<'static, ()> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Cross-process exclusion shared with the Node MCP/CLI writer. Never break an
+/// existing writer's lock by timeout: copying a large attachment can take minutes.
+pub(crate) struct VaultWriter(PathBuf);
+
+impl Drop for VaultWriter {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) fn acquire_vault_writer(root: &Path) -> Result<VaultWriter, String> {
+    let lock = safe_join(root, ".bentovault/write.lock")?;
+    fs::create_dir_all(root.join(".bentovault")).map_err(|e| e.to_string())?;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&lock)
+        .map_err(|e| if e.kind() == ErrorKind::AlreadyExists {
+            format!("仓库正在写入，请稍后重试。若应用异常退出，请确认所有写入进程已关闭后清理 {}", lock.display())
+        } else {
+            format!("无法锁定仓库写入: {}", e)
+        })?;
+    let guard = VaultWriter(lock);
+    let result = write!(file, "{}", std::process::id());
+    drop(file);
+    result.map_err(|e| e.to_string())?;
+    Ok(guard)
 }
 
 pub fn now_iso() -> String {
@@ -321,6 +357,47 @@ fn is_retryable_replace_error(err: &std::io::Error) -> bool {
     }
 }
 
+/// Publish a new file without replacing a path created since the directory scan.
+pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    publish_new_file(path, bytes)
+}
+
+fn publish_new_file(path: &Path, mut reader: impl std::io::Read) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)
+        .map_err(|e| format!("无法独占创建 {}: {}", path.display(), e))?;
+    let result = std::io::copy(&mut reader, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = fs::remove_file(path);
+        return Err(format!("写入 {} 失败: {}", path.display(), e));
+    }
+    Ok(())
+}
+
+fn copy_new_file(source: &Path, destination: &Path) -> Result<(), String> {
+    let file = File::open(source)
+        .map_err(|e| format!("无法读取源文件 {}: {}", source.display(), e))?;
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = destination.with_file_name(format!(".copy.{}.{}.bvtmp", std::process::id(), seq));
+    publish_new_file(&temp, file)?;
+    // Link the completed staging file without ever replacing an existing name.
+    // Android storage providers and FAT volumes may not support hard links.
+    let result = match fs::hard_link(&temp, destination) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            Err(format!("目标文件已存在，已停止复制 {}", destination.display()))
+        }
+        Err(_) => File::open(&temp)
+            .map_err(|e| e.to_string())
+            .and_then(|reader| publish_new_file(destination, reader)),
+    };
+    let _ = fs::remove_file(temp);
+    result
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
@@ -340,12 +417,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         seq
     ));
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
+    let mut f = File::options().write(true).create_new(true).open(&tmp)
+        .map_err(|e| format!("无法独占创建临时文件 {}: {}", tmp.display(), e))?;
+    let write_res = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("写入临时文件失败 ({}): {}", tmp.display(), e));
@@ -432,6 +507,9 @@ fn extract_known_state_from_cards(cards: &[BentoCard]) -> VaultKnownState {
                 state.card_ids.insert(id.clone());
                 for g in &data.guides {
                     state.guide_ids.insert(g.id.clone());
+                    let mut meta = g.clone();
+                    meta.markdown = String::new();
+                    state.guide_meta.insert(meta.id.clone(), meta);
                     if let Ok(rel) = normalize_rel_path(&g.file_path) {
                         state.guides.insert(rel);
                     }
@@ -447,17 +525,155 @@ fn extract_known_state_from_cards(cards: &[BentoCard]) -> VaultKnownState {
                 state.card_ids.insert(id.clone());
                 for f in &data.files {
                     state.file_ids.insert(f.id.clone());
+                    let mut meta = f.clone();
+                    meta.text_content = None;
+                    meta.preview_data_url = None;
+                    meta.binary_base64 = None;
+                    state.file_meta.insert(meta.id.clone(), meta);
                     if let Ok(rel) = normalize_rel_path(&f.relative_path) {
                         state.files.insert(rel);
                     }
                 }
             }
-            BentoCard::Shortcuts { id, .. } => {
+            BentoCard::Shortcuts { id, data, .. } => {
                 state.card_ids.insert(id.clone());
+                for item in &data.items {
+                    state.shortcut_ids.insert(item.id.clone());
+                }
             }
         }
     }
     state
+}
+
+fn build_known_state_from_snapshot(snapshot: &VaultSnapshot) -> VaultKnownState {
+    let mut known = extract_known_state_from_cards(&snapshot.cards);
+    known.board_ids = snapshot.boards.iter().map(|b| b.id.clone()).collect();
+    for card in &snapshot.cards {
+        match card {
+            BentoCard::Guide { data, .. } => {
+                for g in &data.guides {
+                    if let Ok(rel) = normalize_rel_path(&g.file_path) {
+                        known
+                            .file_hashes
+                            .insert(rel, sha256_bytes(g.markdown.as_bytes()));
+                    }
+                }
+            }
+            BentoCard::Cheatsheet { data, .. } => {
+                if let Ok(rel) = normalize_rel_path(&data.table_path) {
+                    let td = TableDiskFile {
+                        view_mode: data.view_mode.clone(),
+                        columns: data.columns.clone(),
+                        rows: data.rows.clone(),
+                    };
+                    if let Ok(js) = serde_json::to_string_pretty(&td) {
+                        known.file_hashes.insert(rel.clone(), sha256_bytes(js.as_bytes()));
+                    }
+                    known.table_baselines.insert(rel, td);
+                }
+            }
+            BentoCard::FileVault { data, .. } => {
+                for f in &data.files {
+                    if let Some(txt) = &f.text_content {
+                        if let Ok(rel) = normalize_rel_path(&f.relative_path) {
+                            known.file_hashes.insert(rel, sha256_bytes(txt.as_bytes()));
+                        }
+                    }
+                }
+            }
+            BentoCard::Shortcuts { .. } => {}
+        }
+    }
+    known
+}
+
+/// Explicitly advances the frontend-acknowledged baseline ONLY after the UI has actually
+/// accepted an external/synced snapshot (P0-B).
+pub fn acknowledge_frontend_snapshot(root: &Path, snapshot: &VaultSnapshot) {
+    let _guard = lock_disk_io();
+    let known = build_known_state_from_snapshot(snapshot);
+    record_known_state(root, known);
+}
+
+fn build_external_conflict_rel_path(rel: &str) -> String {
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = Utc::now().format("%Y%m%d-%H%M%S");
+    match rel.rsplit_once('.') {
+        Some((stem, ext)) if !ext.contains('/') => {
+            format!("{}.conflict-external-{}-{}.{}", stem, ts, seq, ext)
+        }
+        _ => format!("{}.conflict-external-{}-{}", rel, ts, seq),
+    }
+}
+
+fn merge_table_disk_files(
+    base: &TableDiskFile,
+    next: &TableDiskFile,
+    disk: &TableDiskFile,
+) -> TableDiskFile {
+    let base_cols_json = serde_json::to_string(&base.columns).unwrap_or_default();
+    let next_cols_json = serde_json::to_string(&next.columns).unwrap_or_default();
+    let mut out = TableDiskFile {
+        view_mode: if next.view_mode != base.view_mode {
+            next.view_mode.clone()
+        } else {
+            disk.view_mode.clone()
+        },
+        columns: if next_cols_json != base_cols_json {
+            next.columns.clone()
+        } else {
+            disk.columns.clone()
+        },
+        rows: disk.rows.clone(),
+    };
+
+    let base_map: HashMap<&str, String> = base
+        .rows
+        .iter()
+        .map(|r| (r.id.as_str(), serde_json::to_string(r).unwrap_or_default()))
+        .collect();
+    let next_ids: HashSet<&str> = next.rows.iter().map(|r| r.id.as_str()).collect();
+
+    for nr in &next.rows {
+        let nr_json = serde_json::to_string(nr).unwrap_or_default();
+        let br = base_map.get(nr.id.as_str());
+        if br == Some(&nr_json) {
+            continue;
+        }
+        if let Some(idx) = out.rows.iter().position(|r| r.id == nr.id) {
+            let dr_json = serde_json::to_string(&out.rows[idx]).unwrap_or_default();
+            if dr_json == nr_json {
+                continue;
+            }
+            if br != Some(&dr_json) {
+                // Also covers two independent insertions with the same user-specified ID.
+                let mut conflict = out.rows[idx].clone();
+                conflict.id = format!("{}-conflict-{}-{}", nr.id, Utc::now().timestamp_millis(),
+                    TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed));
+                out.rows.push(conflict);
+            }
+            out.rows[idx] = nr.clone();
+        } else {
+            out.rows.push(nr.clone());
+        }
+    }
+
+    // Apply explicit deletions ONLY for rows known to baseline and unmodified on disk
+    out.rows.retain(|dr| {
+        if next_ids.contains(dr.id.as_str()) {
+            return true;
+        }
+        match base_map.get(dr.id.as_str()) {
+            Some(br_json) => {
+                let dr_json = serde_json::to_string(dr).unwrap_or_default();
+                dr_json != *br_json
+            }
+            None => true,
+        }
+    });
+
+    out
 }
 
 fn record_known_state(root: &Path, state: VaultKnownState) {
@@ -513,16 +729,55 @@ fn read_existing_boards_on_disk(
             .map_err(|e| format!("无法读取看板文件 ({}): {}", path.display(), e))?;
         let board_file: BoardDiskFile = serde_json::from_str(&raw)
             .map_err(|e| format!("看板文件损坏，已中止保存以防误删 ({}): {}", path.display(), e))?;
+        if name.strip_suffix(".json") != Some(&board_file.board_id) {
+            return Err(format!("看板文件名与标识不符，已停止保存 {}", name));
+        }
         let sub = extract_known_state_from_cards(&board_file.cards);
         refs.guides.extend(sub.guides);
         refs.tables.extend(sub.tables);
         refs.files.extend(sub.files);
         refs.guide_ids.extend(sub.guide_ids);
         refs.file_ids.extend(sub.file_ids);
+        refs.file_meta.extend(sub.file_meta);
+        refs.shortcut_ids.extend(sub.shortcut_ids);
         refs.card_ids.extend(sub.card_ids);
         board_files.insert(board_file.board_id.clone(), board_file);
     }
+    for rel in &refs.tables {
+        let path = safe_join(root, rel)?;
+        match fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice::<TableDiskFile>(&bytes)
+                    .map_err(|e| format!("速查表 JSON 损坏，已停止保存 {}: {}", rel, e))?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("无法校验速查表 {}: {}", rel, e)),
+        }
+    }
     Ok((refs, board_files))
+}
+
+/// Creating a vault must never implicitly reset a damaged or partially restored vault.
+pub fn initialize_vault_on_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> {
+    let _guard = lock_disk_io();
+    let _writer = acquire_vault_writer(root)?;
+    if root.join("vault.json").try_exists().map_err(|e| e.to_string())? {
+        return Err("目标目录已存在仓库，请直接打开".into());
+    }
+    for name in ["boards", "guides", "tables", "files", "assets", ".bentovault"] {
+        let dir = root.join(name);
+        if !dir.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        for entry in WalkDir::new(&dir) {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().is_dir() && entry.path() != _writer.0 {
+                return Err(format!("检测到已有仓库数据但缺少 vault.json，已停止初始化。请恢复原仓库的 vault.json 或选择其他目录（{}）", name));
+            }
+        }
+    }
+    clear_known_state(root);
+    save_under_lock(root, snapshot)
 }
 
 /// Persists a VaultSnapshot into the transparent plaintext directory layout:
@@ -533,6 +788,11 @@ fn read_existing_boards_on_disk(
 /// - `files/**` (real parameter/media/office/binary files)
 pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> {
     let _guard = lock_disk_io();
+    let _writer = acquire_vault_writer(root)?;
+    save_under_lock(root, snapshot)
+}
+
+fn save_under_lock(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> {
     ensure_vault_dirs(root)?;
 
     for b in &snapshot.boards {
@@ -543,25 +803,29 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
     // any externally added boards/cards/items (e.g., created by MCP/CLI Agent since last desktop load/save).
     let (disk_refs, existing_boards) = read_existing_boards_on_disk(root)?;
     let baseline = get_known_state(root);
-    let delete_candidate_refs = baseline.clone().unwrap_or(disk_refs);
+    // Files merely present on disk are never proof that the user deleted them.
+    let empty = VaultKnownState::default();
+    let delete_candidate_refs = baseline.as_ref().unwrap_or(&empty);
 
     let mut merged_boards = snapshot.boards.clone();
-    let mut active_board_ids: HashSet<String> = merged_boards.iter().map(|b| b.id.clone()).collect();
+    let mut active_board_ids: HashSet<String> = snapshot.boards.iter().map(|b| b.id.clone()).collect();
     let meta_path = root.join("vault.json");
-    if let Some(base) = &baseline {
-        if let Ok(raw_meta) = fs::read_to_string(&meta_path) {
-            if let Ok(disk_meta) = serde_json::from_str::<VaultMetaDisk>(&raw_meta) {
-                for db in disk_meta.boards {
-                    if !base.board_ids.contains(&db.id) && !active_board_ids.contains(&db.id) {
-                        if validate_safe_id(&db.id, "外部新增看板").is_ok() {
-                            active_board_ids.insert(db.id.clone());
-                            merged_boards.push(db);
-                        }
-                    }
+    let previous_meta = match fs::read_to_string(&meta_path) {
+        Ok(raw) => {
+            let disk_meta: VaultMetaDisk = serde_json::from_str(&raw)
+                .map_err(|e| format!("vault.json 损坏，已停止保存: {}", e))?;
+            for db in disk_meta.boards {
+                if !delete_candidate_refs.board_ids.contains(&db.id) && active_board_ids.insert(db.id.clone()) {
+                    validate_safe_id(&db.id, "外部新增看板")?;
+                    merged_boards.push(db);
                 }
             }
+            Some(raw)
         }
-    }
+        Err(e) if e.kind() == ErrorKind::NotFound && existing_boards.is_empty()
+            && !manifest_path(root).exists() && baseline.is_none() => None,
+        Err(e) => return Err(format!("无法读取 vault.json，已停止保存以保护原仓库: {}", e)),
+    };
 
     let meta = VaultMetaDisk {
         version: snapshot.version,
@@ -571,9 +835,6 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
         boards: merged_boards.clone(),
     };
     let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-    if fs::read_to_string(&meta_path).ok().as_deref() != Some(meta_json.as_str()) {
-        atomic_write(&meta_path, meta_json.as_bytes())?;
-    }
 
     let mut cards_by_board: HashMap<String, Vec<BentoCard>> = HashMap::new();
     for b in &merged_boards {
@@ -585,7 +846,36 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
     let mut active_file_paths: HashSet<String> = HashSet::new();
     let mut active_guide_ids: HashSet<String> = HashSet::new();
     let mut active_file_ids: HashSet<String> = HashSet::new();
+    let mut active_shortcut_ids: HashSet<String> = HashSet::new();
     let mut active_card_ids: HashSet<String> = HashSet::new();
+    let mut external_conflict_guides_by_card: HashMap<String, Vec<GuideItem>> = HashMap::new();
+    let mut external_conflict_files_by_card: HashMap<String, Vec<VaultFileItem>> = HashMap::new();
+
+    // Materialize disk-only conflict copies across *all* cards before modifying
+    // any source. A source and its renamed copy may belong to different cards.
+    let mut copied_paths = HashSet::new();
+    for card in &snapshot.cards {
+        let BentoCard::FileVault { data, .. } = card else { continue };
+        for file in &data.files {
+            let Some(source) = &file.conflict_source_relative_path else { continue };
+            let src = normalize_rel_path(source)?;
+            let dst = normalize_rel_path(&file.relative_path)?;
+            if !src.starts_with("files/") || !dst.starts_with("files/") || src == dst {
+                return Err(format!("冲突副本路径无效 {} -> {}", src, dst));
+            }
+            let src_path = safe_join(root, &src)?;
+            let dst_path = safe_join(root, &dst)?;
+            if dst_path.try_exists().map_err(|e| e.to_string())? {
+                // A previous successful save can leave the one-shot hint in React.
+                if !disk_refs.file_meta.get(&file.id).is_some_and(|f| f.relative_path == dst) {
+                    return Err(format!("冲突副本路径已被占用，已停止写入 {}", dst));
+                }
+            } else {
+                copy_new_file(&src_path, &dst_path)?;
+            }
+            copied_paths.insert(src);
+        }
+    }
 
     for card in &snapshot.cards {
         validate_safe_id(card.board_id(), "卡片所属看板")?;
@@ -599,8 +889,62 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
                     guide.file_path = rel.clone();
                     active_guide_paths.insert(rel.clone());
                     let disk_path = safe_join(root, &rel)?;
+                    let snap_hash = sha256_bytes(guide.markdown.as_bytes());
+                    if disk_path.exists() && !disk_refs.guides.contains(&rel)
+                        && !delete_candidate_refs.guides.contains(&rel)
+                        && fs::read_to_string(&disk_path).as_deref().ok() != Some(guide.markdown.as_str())
+                    {
+                        return Err(format!("攻略文件已存在且未登记，已停止覆盖 {}", rel));
+                    }
+                    let base_hash = baseline
+                        .as_ref()
+                        .and_then(|b| b.file_hashes.get(&rel))
+                        .cloned();
                     let should_write = match fs::read_to_string(&disk_path) {
-                        Ok(existing) => existing != guide.markdown,
+                        Ok(existing) => {
+                            if existing == guide.markdown {
+                                false
+                            } else {
+                                let disk_hash = sha256_bytes(existing.as_bytes());
+                                let frontend_untouched =
+                                    base_hash.as_deref() == Some(snap_hash.as_str());
+                                if frontend_untouched {
+                                    false
+                                } else {
+                                    if base_hash.is_none() {
+                                        return Err(format!("攻略缺少可验证的基线，已停止覆盖 {}", rel));
+                                    }
+                                    // If BOTH frontend AND external process modified this guide since baseline,
+                                    // preserve the external disk edit as a visible conflict copy before writing!
+                                    if let Some(bh) = &base_hash {
+                                        if disk_hash != *bh {
+                                            let copy_rel = build_external_conflict_rel_path(&rel);
+                                            let copy_path = safe_join(root, &copy_rel)?;
+                                            write_new_file(&copy_path, existing.as_bytes())?;
+                                            active_guide_paths.insert(copy_rel.clone());
+                                            external_conflict_guides_by_card
+                                                .entry(id.clone())
+                                                .or_default()
+                                                .push(GuideItem {
+                                                    id: format!(
+                                                        "{}-ext-conflict-{}",
+                                                        guide.id,
+                                                        TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+                                                    ),
+                                                    title: format!("{}（外部并发编辑副本）", guide.title),
+                                                    file_path: copy_rel,
+                                                    summary: "桌面与外部工具并发修改时自动保留的磁盘副本".into(),
+                                                    tags: vec!["冲突副本".into()],
+                                                    markdown: String::new(),
+                                                    updated_at: now_iso(),
+                                                    linked_files: Some(vec![]),
+                                                });
+                                        }
+                                    }
+                                    true
+                                }
+                            }
+                        }
                         Err(e) if e.kind() == ErrorKind::NotFound => true,
                         Err(e) => {
                             return Err(format!("读取攻略文件失败 ({}): {}", rel, e));
@@ -609,6 +953,7 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
                     if should_write {
                         atomic_write(&disk_path, guide.markdown.as_bytes())?;
                     }
+
                     // Keep board JSON clean and lightweight; canonical markdown lives in guides/*.md
                     guide.markdown.clear();
                 }
@@ -626,22 +971,67 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
                 let table_json =
                     serde_json::to_string_pretty(&table_disk).map_err(|e| e.to_string())?;
                 let disk_path = safe_join(root, &rel)?;
-                let should_write = match fs::read_to_string(&disk_path) {
-                    Ok(existing) => existing != table_json,
-                    Err(e) if e.kind() == ErrorKind::NotFound => true,
+                let snap_hash = sha256_bytes(table_json.as_bytes());
+                let base_hash = baseline
+                    .as_ref()
+                    .and_then(|b| b.file_hashes.get(&rel))
+                    .cloned();
+                let mut payload_to_write: Option<String> = None;
+                match fs::read_to_string(&disk_path) {
+                    Ok(existing) => {
+                        if existing != table_json {
+                            if !disk_refs.tables.contains(&rel) && !delete_candidate_refs.tables.contains(&rel) {
+                                return Err(format!("速查表已存在且未登记，已停止覆盖 {}", rel));
+                            }
+                            let disk_hash = sha256_bytes(existing.as_bytes());
+                            let frontend_untouched =
+                                base_hash.as_deref() == Some(snap_hash.as_str());
+                            if !frontend_untouched {
+                                if let (Some(bh), Some(base_tbl)) = (
+                                    &base_hash,
+                                    baseline.as_ref().and_then(|b| b.table_baselines.get(&rel)),
+                                ) {
+                                    if disk_hash != *bh {
+                                        // Both Desktop and Agent/external modified the same table -> 3-way row merge!
+                                        let disk_tbl: TableDiskFile =
+                                            serde_json::from_str(&existing).map_err(|e| {
+                                                format!("速查表 JSON 损坏，已中止覆盖 ({}): {}", rel, e)
+                                            })?;
+                                        let merged_tbl =
+                                            merge_table_disk_files(base_tbl, &table_disk, &disk_tbl);
+                                        let merged_json = serde_json::to_string_pretty(&merged_tbl)
+                                            .map_err(|e| e.to_string())?;
+                                        if merged_json != existing {
+                                            payload_to_write = Some(merged_json);
+                                        }
+                                    } else {
+                                        payload_to_write = Some(table_json.clone());
+                                    }
+                                } else {
+                                    return Err(format!("速查表缺少可验证的基线，已停止覆盖 {}", rel));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        payload_to_write = Some(table_json.clone());
+                    }
                     Err(e) => {
                         return Err(format!("读取速查表文件失败 ({}): {}", rel, e));
                     }
                 };
-                if should_write {
-                    atomic_write(&disk_path, table_json.as_bytes())?;
+                if let Some(json) = payload_to_write {
+                    atomic_write(&disk_path, json.as_bytes())?;
                 }
+
+
                 data.rows.clear();
             }
             BentoCard::FileVault { id, data, .. } => {
                 active_card_ids.insert(id.clone());
                 let folder_rel = normalize_rel_path(&data.folder_path)?;
                 data.folder_path = folder_rel;
+
                 for file in &mut data.files {
                     active_file_ids.insert(file.id.clone());
                     let rel = normalize_rel_path(&file.relative_path)?;
@@ -651,8 +1041,74 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
 
                     if file.sync_state != "remote-only" {
                         if let Some(text) = &file.text_content {
+                            let snap_hash = sha256_bytes(text.as_bytes());
+                            let base_hash = baseline
+                                .as_ref()
+                                .and_then(|b| b.file_hashes.get(&rel))
+                                .cloned();
                             let should_write = match fs::read_to_string(&disk_path) {
-                                Ok(existing) => existing != *text,
+                                Ok(existing) => {
+                                    if existing == *text {
+                                        false
+                                    } else {
+                                        let disk_hash = sha256_bytes(existing.as_bytes());
+                                        let frontend_untouched =
+                                            base_hash.as_deref() == Some(snap_hash.as_str());
+                                        if frontend_untouched {
+                                            false
+                                        } else {
+                                            if base_hash.is_none() && !copied_paths.contains(&rel) {
+                                                return Err(format!("文件已存在且缺少可验证的基线，已停止覆盖 {}", rel));
+                                            }
+                                            if let Some(bh) = &base_hash {
+                                                if disk_hash != *bh {
+                                                    let copy_rel =
+                                                        build_external_conflict_rel_path(&rel);
+                                                    let copy_path = safe_join(root, &copy_rel)?;
+                                                    write_new_file(&copy_path, existing.as_bytes())?;
+                                                    active_file_paths.insert(copy_rel.clone());
+                                                    let copy_name = Path::new(&copy_rel)
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or(&file.name)
+                                                        .to_string();
+                                                    external_conflict_files_by_card
+                                                        .entry(id.clone())
+                                                        .or_default()
+                                                        .push(VaultFileItem {
+                                                            id: format!(
+                                                                "{}-ext-conflict-{}",
+                                                                file.id,
+                                                                TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+                                                            ),
+                                                            name: copy_name,
+                                                            relative_path: copy_rel,
+                                                            extension: file.extension.clone(),
+                                                            category: file.category.clone(),
+                                                            mime_type: file.mime_type.clone(),
+                                                            size_bytes: existing.len() as u64,
+                                                            note: format!(
+                                                                "桌面与外部工具并发修改时自动保留的磁盘副本（原文件 {}）",
+                                                                file.name
+                                                            ),
+                                                            tags: vec!["冲突副本".into()],
+                                                            updated_at: now_iso(),
+                                                            sync_state: "synced".into(),
+                                                            pinned_offline: false,
+                                                            pinned_top: Some(false),
+                                                            open_count: Some(0),
+                                                            last_opened_at: None,
+                                                            text_content: None,
+                                                            preview_data_url: None,
+                                                            binary_base64: None,
+                                                            conflict_source_relative_path: None,
+                                                        });
+                                                }
+                                            }
+                                            true
+                                        }
+                                    }
+                                }
                                 Err(e) if e.kind() == ErrorKind::NotFound => true,
                                 Err(e) => {
                                     return Err(format!("读取参数文件失败 ({}): {}", rel, e));
@@ -660,20 +1116,23 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
                             };
                             if should_write {
                                 atomic_write(&disk_path, text.as_bytes())?;
+                                file.size_bytes = text.len() as u64;
+                            } else if let Ok(meta) = fs::metadata(&disk_path) {
+                                file.size_bytes = meta.len();
                             }
-                            file.size_bytes = text.len() as u64;
+
                         } else if let Some(b64) = &file.binary_base64 {
                             if !disk_path.exists() {
                                 let bytes = base64::engine::general_purpose::STANDARD
                                     .decode(b64)
                                     .map_err(|e| format!("解码附件数据失败 ({}): {}", rel, e))?;
-                                atomic_write(&disk_path, &bytes)?;
+                                write_new_file(&disk_path, &bytes)?;
                                 file.size_bytes = bytes.len() as u64;
                             }
                         } else if let Some(url) = &file.preview_data_url {
                             if !disk_path.exists() {
                                 if let Some(bytes) = decode_data_url_bytes(url) {
-                                    atomic_write(&disk_path, &bytes)?;
+                                    write_new_file(&disk_path, &bytes)?;
                                     file.size_bytes = bytes.len() as u64;
                                 }
                             }
@@ -682,14 +1141,18 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
                         }
                     }
 
-                    // Never store bulky file contents inside board JSON
+                    // Never store bulky file contents or transient conflict copy hints inside board JSON
                     file.text_content = None;
                     file.preview_data_url = None;
                     file.binary_base64 = None;
+                    file.conflict_source_relative_path = None;
                 }
             }
-            BentoCard::Shortcuts { id, .. } => {
+            BentoCard::Shortcuts { id, data, .. } => {
                 active_card_ids.insert(id.clone());
+                for item in &data.items {
+                    active_shortcut_ids.insert(item.id.clone());
+                }
             }
         }
 
@@ -697,6 +1160,30 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
             .entry(stripped.board_id().to_string())
             .or_default()
             .push(stripped);
+    }
+
+    // Snapshot ONLY what the frontend actually knows BEFORE merging externally added Agent items
+    // or newly created external conflict copies. This ensures 2nd, 3rd, and Nth consecutive stale
+    // desktop saves NEVER delete Agent-added items or conflict copies until the frontend acknowledges them!
+    let frontend_known = build_known_state_from_snapshot(snapshot);
+
+    // Attach any newly created external conflict copies to their board cards (after frontend_known snapshot)
+    for cards in cards_by_board.values_mut() {
+        for card in cards.iter_mut() {
+            match card {
+                BentoCard::Guide { id, data, .. } => {
+                    if let Some(extras) = external_conflict_guides_by_card.remove(id) {
+                        data.guides.extend(extras);
+                    }
+                }
+                BentoCard::FileVault { id, data, .. } => {
+                    if let Some(extras) = external_conflict_files_by_card.remove(id) {
+                        data.files.extend(extras);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // Preserve items externally added to boards/*.json (e.g. by MCP/CLI Agent while desktop was open)
@@ -723,6 +1210,15 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
                             .find(|c| matches!(c, BentoCard::Guide { id: cid, .. } if cid == id))
                         {
                             for g in &disk_data.guides {
+                                if let (Some(old), Some(local)) = (base.guide_meta.get(&g.id),
+                                    cur_data.guides.iter_mut().find(|v| v.id == g.id)) {
+                                    if local.title == old.title { local.title.clone_from(&g.title); }
+                                    if local.summary == old.summary { local.summary.clone_from(&g.summary); }
+                                    if local.tags == old.tags { local.tags.clone_from(&g.tags); }
+                                    if serde_json::to_value(&local.linked_files).ok() == serde_json::to_value(&old.linked_files).ok() {
+                                        local.linked_files.clone_from(&g.linked_files);
+                                    }
+                                }
                                 if !base.guide_ids.contains(&g.id)
                                     && !active_guide_ids.contains(&g.id)
                                 {
@@ -751,6 +1247,13 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
                             )
                         {
                             for f in &disk_data.files {
+                                if let (Some(old), Some(local)) = (base.file_meta.get(&f.id),
+                                    cur_data.files.iter_mut().find(|v| v.id == f.id)) {
+                                    if local.note == old.note { local.note.clone_from(&f.note); }
+                                    if local.tags == old.tags { local.tags.clone_from(&f.tags); }
+                                    if local.pinned_top == old.pinned_top { local.pinned_top = f.pinned_top; }
+                                    if local.pinned_offline == old.pinned_offline { local.pinned_offline = f.pinned_offline; }
+                                }
                                 if !base.file_ids.contains(&f.id)
                                     && !active_file_ids.contains(&f.id)
                                 {
@@ -772,10 +1275,28 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
                             target_cards.push(disk_card.clone());
                         }
                     }
-                    BentoCard::Shortcuts { id, .. } => {
+                    BentoCard::Shortcuts { id, data: disk_data, .. } => {
                         if !base.card_ids.contains(id) && !active_card_ids.contains(id) {
                             active_card_ids.insert(id.clone());
+                            for item in &disk_data.items {
+                                active_shortcut_ids.insert(item.id.clone());
+                            }
                             target_cards.push(disk_card.clone());
+                        } else if let Some(BentoCard::Shortcuts { data: cur_data, .. }) =
+                            target_cards.iter_mut().find(
+                                |c| matches!(c, BentoCard::Shortcuts { id: cid, .. } if cid == id),
+                            )
+                        {
+                            // Preserve shortcut items added externally (e.g. by Agent addShortcut)
+                            // to an existing Shortcuts card!
+                            for item in &disk_data.items {
+                                if !base.shortcut_ids.contains(&item.id)
+                                    && !active_shortcut_ids.contains(&item.id)
+                                {
+                                    active_shortcut_ids.insert(item.id.clone());
+                                    cur_data.items.push(item.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -804,12 +1325,16 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
             atomic_write(&path, json.as_bytes())?;
         }
     }
+    if previous_meta.as_deref() != Some(meta_json.as_str()) {
+        atomic_write(&meta_path, meta_json.as_bytes())?;
+    }
     if let Ok(entries) = fs::read_dir(&boards_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".json")
                 && !is_internal_bvtmp_name(&name)
                 && !is_conflict_copy_path(&name)
+                && name.strip_suffix(".json").is_some_and(|id| delete_candidate_refs.board_ids.contains(id))
                 && !active_board_files.contains(&name)
             {
                 let _ = fs::remove_file(entry.path());
@@ -823,18 +1348,8 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
     delete_explicitly_removed(root, &delete_candidate_refs.tables, &active_table_paths);
     delete_explicitly_removed(root, &delete_candidate_refs.files, &active_file_paths);
 
-    record_known_state(
-        root,
-        VaultKnownState {
-            board_ids: active_board_ids,
-            guides: active_guide_paths,
-            tables: active_table_paths,
-            files: active_file_paths,
-            guide_ids: active_guide_ids,
-            file_ids: active_file_ids,
-            card_ids: active_card_ids,
-        },
-    );
+    // Record ONLY the frontend-acknowledged baseline (excluding externally merged Agent items).
+    record_known_state(root, frontend_known);
 
     Ok(())
 }
@@ -905,6 +1420,7 @@ pub fn import_local_files_to_vault(
     existing_names_lower: &HashSet<String>,
 ) -> Result<Vec<VaultFileItem>, String> {
     let _guard = lock_disk_io();
+    let _writer = acquire_vault_writer(root)?;
     let folder_rel = normalize_rel_path(folder_path)?;
     let manifest = load_manifest_unlocked(root);
     let mut seen = existing_names_lower.clone();
@@ -950,28 +1466,7 @@ pub fn import_local_files_to_vault(
             }
         }
 
-        let parent = dest
-            .parent()
-            .ok_or_else(|| format!("无效目标路径: {}", dest.display()))?;
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目标目录失败 ({}): {}", parent.display(), e))?;
-
-        let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(
-            ".{}.{}.{}.bvtmp",
-            target_name,
-            std::process::id(),
-            seq
-        ));
-        if let Err(e) = fs::copy(src, &tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("复制文件失败 ({}): {}", target_name, e));
-        }
-        if let Err(e) = replace_file_atomically(&tmp, &dest) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("提交导入文件失败 ({}): {}", target_name, e));
-        }
-
+        copy_new_file(src, &dest)?;
         let meta = fs::metadata(&dest)
             .map_err(|e| format!("读取已导入文件信息失败 ({}): {}", target_name, e))?;
         let ext = dest
@@ -1004,6 +1499,7 @@ pub fn import_local_files_to_vault(
             text_content: None,
             preview_data_url: None,
             binary_base64: None,
+            conflict_source_relative_path: None,
         };
         hydrate_file_from_disk(root, &mut item, &manifest);
         seen.insert(lower);
@@ -1016,6 +1512,7 @@ pub fn import_local_files_to_vault(
 
 pub fn copy_vault_files_on_disk(root: &Path, copies: &[(String, String)]) -> Result<(), String> {
     let _guard = lock_disk_io();
+    let _writer = acquire_vault_writer(root)?;
     for (from_rel, to_rel) in copies {
         let src = safe_join(root, from_rel)?;
         if !src.is_file() {
@@ -1025,30 +1522,7 @@ pub fn copy_vault_files_on_disk(root: &Path, copies: &[(String, String)]) -> Res
             ));
         }
         let dst = safe_join(root, to_rel)?;
-        let parent = dst
-            .parent()
-            .ok_or_else(|| format!("无效目标路径: {}", dst.display()))?;
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建目录失败 ({}): {}", parent.display(), e))?;
-        let file_name = dst
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("copy");
-        let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(
-            ".{}.{}.{}.bvtmp",
-            file_name,
-            std::process::id(),
-            seq
-        ));
-        if let Err(e) = fs::copy(&src, &tmp) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("复制附件失败 ({} -> {}): {}", from_rel, to_rel, e));
-        }
-        if let Err(e) = replace_file_atomically(&tmp, &dst) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("提交复制附件失败 ({}): {}", to_rel, e));
-        }
+        copy_new_file(&src, &dst)?;
     }
     Ok(())
 }
@@ -1099,6 +1573,24 @@ fn hydrate_file_from_disk(root: &Path, file: &mut VaultFileItem, manifest: &Sync
 pub fn load_vault_from_disk(
     root: &Path,
     device_cfg: &DeviceConfig,
+) -> Result<VaultSnapshot, String> {
+    load_vault_from_disk_internal(root, device_cfg, true)
+}
+
+/// Reads the vault from disk WITHOUT advancing the frontend-acknowledged baseline (`LAST_KNOWN_REFS`).
+/// Used by sync, external change scan, conflict resolution, and staging validation so that
+/// snapshots not yet accepted by the frontend can never cause false deletion or overwrite (P0-B).
+pub fn load_vault_from_disk_readonly(
+    root: &Path,
+    device_cfg: &DeviceConfig,
+) -> Result<VaultSnapshot, String> {
+    load_vault_from_disk_internal(root, device_cfg, false)
+}
+
+fn load_vault_from_disk_internal(
+    root: &Path,
+    device_cfg: &DeviceConfig,
+    advance_baseline: bool,
 ) -> Result<VaultSnapshot, String> {
     let _guard = lock_disk_io();
     let meta_path = root.join("vault.json");
@@ -1194,13 +1686,10 @@ pub fn load_vault_from_disk(
         }
     }
 
-    let mut known = extract_known_state_from_cards(&cards);
-    known.board_ids = meta.boards.iter().map(|b| b.id.clone()).collect();
-    record_known_state(root, known);
     let active_webdav = get_webdav_for_vault(device_cfg, root);
     let sync_status = build_sync_status(&active_webdav, &manifest);
 
-    Ok(VaultSnapshot {
+    let snapshot = VaultSnapshot {
         version: meta.version,
         vault_name: meta.vault_name,
         vault_root_path: root.to_string_lossy().into_owned(),
@@ -1210,7 +1699,230 @@ pub fn load_vault_from_disk(
         cards,
         webdav: active_webdav,
         sync_status,
-    })
+    };
+
+    if advance_baseline {
+        let known = build_known_state_from_snapshot(&snapshot);
+        record_known_state(root, known);
+    }
+
+    Ok(snapshot)
+}
+
+/// Strictly verifies that every board, guide, cheatsheet, and non-deferred FileVault file
+/// referenced by `vault.json` exists on disk (used when validating an initial WebDAV pull in staging).
+pub fn verify_vault_completeness_on_disk(root: &Path) -> Result<(), String> {
+    let meta_raw = fs::read_to_string(root.join("vault.json"))
+        .map_err(|e| format!("暂存仓库缺少 vault.json: {}", e))?;
+    let meta: VaultMetaDisk =
+        serde_json::from_str(&meta_raw).map_err(|e| format!("暂存 vault.json 损坏: {}", e))?;
+    let manifest = load_manifest_unlocked(root);
+    for b in &meta.boards {
+        let safe_id = validate_safe_id(&b.id, "看板")?;
+        let bp = root.join("boards").join(format!("{}.json", safe_id));
+        if !bp.is_file() {
+            return Err(format!("远端仓库不完整，缺少看板文件 boards/{}.json", safe_id));
+        }
+        let raw = fs::read_to_string(&bp)
+            .map_err(|e| format!("无法读取暂存看板 boards/{}.json: {}", safe_id, e))?;
+        let bf: BoardDiskFile = serde_json::from_str(&raw)
+            .map_err(|e| format!("暂存看板 JSON 损坏 boards/{}.json: {}", safe_id, e))?;
+        for card in bf.cards {
+            match card {
+                BentoCard::Guide { data, .. } => {
+                    for g in data.guides {
+                        let p = safe_join(root, &g.file_path)?;
+                        if !p.is_file() {
+                            return Err(format!("远端仓库不完整，缺少攻略文件 {}", g.file_path));
+                        }
+                    }
+                }
+                BentoCard::Cheatsheet { data, .. } => {
+                    let p = safe_join(root, &data.table_path)?;
+                    if !p.is_file() {
+                        return Err(format!("远端仓库不完整，缺少速查表文件 {}", data.table_path));
+                    }
+                }
+                BentoCard::FileVault { data, .. } => {
+                    for f in data.files {
+                        let rel = normalize_rel_path(&f.relative_path)?;
+                        let is_remote_only = f.sync_state == "remote-only"
+                            || manifest
+                                .files
+                                .get(&rel)
+                                .map(|m| m.remote_only)
+                                .unwrap_or(false);
+                        if !is_remote_only {
+                            let p = safe_join(root, &rel)?;
+                            if !p.is_file() {
+                                return Err(format!("远端仓库不完整，缺少参数文件 {}", rel));
+                            }
+                        }
+                    }
+                }
+                BentoCard::Shortcuts { .. } => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Transactionally commits a verified initial WebDAV pull from `staging` into `root`:
+/// - Holds `DISK_IO_LOCK` across verification, manifest creation, and commit.
+/// - Uses OS-level `create_new(true)` so concurrently created files in `root` can NEVER be overwritten.
+/// - Registers EVERY file for rollback IMMEDIATELY after `create_new(true)` succeeds (before `write_all`/`sync_all`).
+/// - Commits `.bentovault/sync-manifest.json` inside the transaction BEFORE `vault.json`.
+/// - Commits `vault.json` ABSOLUTE LAST as the visibility marker.
+/// - Rolls back every newly created file (including partial current file & manifest) on ANY error.
+pub fn commit_staged_vault_pull(
+    staging: &Path,
+    root: &Path,
+    downloaded_rels: &[String],
+    manifest: &mut SyncManifest,
+) -> Result<(), String> {
+    let _guard = lock_disk_io();
+    let _writer = acquire_vault_writer(root)?;
+    if root.join("vault.json").exists() {
+        return Err("目标目录已存在 BentoVault 仓库（vault.json），已中止提交以防覆盖".to_string());
+    }
+    let manifest_dst = manifest_path(root);
+    if manifest_dst.exists() {
+        return Err("目标目录已存在同步清单（.bentovault/sync-manifest.json），已中止提交以防覆盖".to_string());
+    }
+    for rel in downloaded_rels {
+        let dst = safe_join(root, rel)?;
+        if dst.exists() {
+            return Err(format!(
+                "提交拉取前检测到目标目录已存在同名文件（{}），已中止提交以防覆盖",
+                rel
+            ));
+        }
+    }
+
+    ensure_vault_dirs(root)?;
+
+    let non_vault: Vec<&String> = downloaded_rels
+        .iter()
+        .filter(|r| r.as_str() != "vault.json")
+        .collect();
+    let vault_rel = downloaded_rels.iter().find(|r| r.as_str() == "vault.json");
+
+    let mut committed_paths: Vec<PathBuf> = Vec::new();
+
+    let rollback = |paths: &[PathBuf]| {
+        for p in paths.iter().rev() {
+            let _ = fs::remove_file(p);
+        }
+    };
+
+    let commit_one = |src_bytes: &[u8],
+                      dst: &Path,
+                      label: &str,
+                      committed: &mut Vec<PathBuf>|
+     -> Result<i64, String> {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建目标子目录失败 ({}): {}", label, e))?;
+        }
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|e| format!("独占提交拉取文件失败（可能存在并发同名文件 {}）: {}", label, e))?;
+        // Register IMMEDIATELY after exclusive creation so write_all/sync_all/metadata failure STILL rolls back!
+        committed.push(dst.to_path_buf());
+        f.write_all(src_bytes)
+            .map_err(|e| format!("写入拉取文件失败 ({}): {}", label, e))?;
+        f.sync_all()
+            .map_err(|e| format!("刷盘拉取文件失败 ({}): {}", label, e))?;
+        drop(f);
+        let meta = fs::metadata(dst)
+            .map_err(|e| format!("读取拉取文件元信息失败 ({}): {}", label, e))?;
+        Ok(file_mtime_ms(&meta))
+    };
+
+    // 1. Commit all non-vault.json files first
+    let checked_join = |base: &Path, rel: &str, paths: &[PathBuf]| {
+        safe_join(base, rel).inspect_err(|_| rollback(paths))
+    };
+    for rel in non_vault {
+        let src = checked_join(staging, rel, &committed_paths)?;
+        let dst = checked_join(root, rel, &committed_paths)?;
+        let bytes = match fs::read(&src) {
+            Ok(b) => b,
+            Err(e) => {
+                rollback(&committed_paths);
+                return Err(format!("读取暂存拉取文件失败 ({}): {}", rel, e));
+            }
+        };
+        match commit_one(&bytes, &dst, rel, &mut committed_paths) {
+            Ok(mtime) => {
+                if let Some(entry) = manifest.files.get_mut(rel) {
+                    entry.mtime_ms = mtime;
+                }
+            }
+            Err(err) => {
+                rollback(&committed_paths);
+                return Err(err);
+            }
+        }
+    }
+
+    // 2. Prepare vault.json bytes from staging BEFORE committing manifest
+    let vault_bytes = match vault_rel {
+        Some(rel) => match fs::read(checked_join(staging, rel, &committed_paths)?) {
+            Ok(b) => Some((rel.clone(), b)),
+            Err(e) => {
+                rollback(&committed_paths);
+                return Err(format!("读取暂存 vault.json 失败: {}", e));
+            }
+        },
+        None => {
+            rollback(&committed_paths);
+            return Err("暂存拉取清单缺少 vault.json".to_string());
+        }
+    };
+
+    // 3. Commit .bentovault/sync-manifest.json INSIDE the transaction BEFORE vault.json
+    manifest.last_synced_at = Some(now_iso());
+    let manifest_json = match serde_json::to_string_pretty(manifest) {
+        Ok(j) => j,
+        Err(e) => {
+            rollback(&committed_paths);
+            return Err(format!("序列化初始同步清单失败: {}", e));
+        }
+    };
+    if let Err(err) = commit_one(
+        manifest_json.as_bytes(),
+        &manifest_dst,
+        ".bentovault/sync-manifest.json",
+        &mut committed_paths,
+    ) {
+        rollback(&committed_paths);
+        return Err(err);
+    }
+
+    // 4. Commit vault.json ABSOLUTE LAST as the visibility marker
+    if let Some((rel, bytes)) = vault_bytes {
+        let dst = checked_join(root, &rel, &committed_paths)?;
+        match commit_one(&bytes, &dst, &rel, &mut committed_paths) {
+            Ok(mtime) => {
+                if let Some(entry) = manifest.files.get_mut(&rel) {
+                    entry.mtime_ms = mtime;
+                }
+                // Best-effort refresh of vault.json mtime_ms inside the already-committed manifest
+                if let Ok(updated_json) = serde_json::to_string_pretty(manifest) {
+                    let _ = atomic_write(&manifest_dst, updated_json.as_bytes());
+                }
+            }
+            Err(err) => {
+                rollback(&committed_paths);
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 pub fn build_sync_status(
@@ -1260,7 +1972,8 @@ pub fn scan_external_disk_changes(
     device_cfg: &DeviceConfig,
 ) -> Result<ExternalScanResult, String> {
     let mut changed_files: Vec<String> = Vec::new();
-    let fresh = load_vault_from_disk(root, device_cfg)?;
+    // Read-only load: do NOT advance frontend baseline until UI explicitly accepts the scanned snapshot!
+    let fresh = load_vault_from_disk_readonly(root, device_cfg)?;
 
     // 1. Detect board-level or vault-level additions/edits (e.g., created by MCP/CLI agent)
     let cur_board_json = serde_json::to_string(&current.boards).unwrap_or_default();
@@ -1436,6 +2149,88 @@ mod tests {
     };
     use tempfile::tempdir;
 
+    #[test]
+    fn missing_meta_or_an_agent_writer_never_resets_an_existing_vault() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut snap = sample_snapshot(root);
+        initialize_vault_on_disk(root, &snap).unwrap();
+        let board = root.join("boards/b1.json");
+        let guide = root.join("guides/deploy.md");
+        let file = root.join("files/params/app.yaml");
+        let originals = [&board, &guide, &file].map(|path| fs::read(path).unwrap());
+        snap.cards.clear();
+        let lock = root.join(".bentovault/write.lock");
+        fs::write(&lock, b"agent").unwrap();
+        assert!(save_vault_to_disk(root, &snap).is_err());
+        assert_eq!(fs::read(&lock).unwrap(), b"agent");
+        fs::remove_file(lock).unwrap();
+        fs::remove_file(root.join("vault.json")).unwrap();
+        clear_known_state(root);
+        assert!(initialize_vault_on_disk(root, &snap).is_err());
+        assert!(save_vault_to_disk(root, &snap).is_err());
+        assert!(!root.join("vault.json").exists());
+        assert_eq!([&board, &guide, &file].map(|path| fs::read(path).unwrap()), originals);
+    }
+
+    #[test]
+    fn cross_card_copy_runs_before_source_update_and_never_replaces_unregistered_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut snap = sample_snapshot(root);
+        save_vault_to_disk(root, &snap).unwrap();
+        let source = "files/params/app.yaml";
+        let dest = "files/params/app.conflict-cross.yaml";
+        let before = fs::read(root.join(source)).unwrap();
+        let mut second = snap.cards[1].clone();
+        if let BentoCard::FileVault { id, data, .. } = &mut second {
+            *id = "another".into();
+            let file = &mut data.files[0];
+            file.id = "another-copy".into();
+            file.relative_path = dest.into();
+            file.text_content = None;
+            file.conflict_source_relative_path = Some(source.into());
+        } else {
+            panic!("expected file card");
+        }
+        snap.cards.push(second);
+        if let BentoCard::FileVault { data, .. } = &mut snap.cards[1] {
+            data.files[0].text_content = Some("edited".into());
+        }
+        fs::write(root.join(dest), b"occupied").unwrap();
+        assert!(save_vault_to_disk(root, &snap).is_err());
+        assert!(copy_vault_files_on_disk(root, &[(source.into(), dest.into())]).is_err());
+        assert_eq!(fs::read(root.join(dest)).unwrap(), b"occupied");
+        assert_eq!(fs::read(root.join(source)).unwrap(), before);
+        fs::remove_file(root.join(dest)).unwrap();
+        save_vault_to_disk(root, &snap).unwrap();
+        save_vault_to_disk(root, &snap).unwrap();
+        assert_eq!(fs::read(root.join(dest)).unwrap(), before);
+        assert_eq!(fs::read(root.join(source)).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn same_id_row_insertions_preserve_both_values() {
+        let make_table = |value: Option<&str>| TableDiskFile {
+            view_mode: "table".into(),
+            columns: vec![],
+            rows: value.into_iter().map(|v| crate::models::CheatsheetRow {
+                id: "new".into(),
+                cells: [("key".into(), v.to_string())].into_iter().collect(),
+                note: None,
+                tags: None,
+            }).collect(),
+        };
+        let merged = merge_table_disk_files(
+            &make_table(None), &make_table(Some("agent")), &make_table(Some("desktop")),
+        );
+        assert_eq!(merged.rows.len(), 2);
+        assert_ne!(merged.rows[0].id, merged.rows[1].id);
+        for value in ["agent", "desktop"] {
+            assert!(merged.rows.iter().any(|row| row.cells["key"] == value));
+        }
+    }
+
     fn sample_snapshot(root: &Path) -> VaultSnapshot {
         VaultSnapshot {
             version: 1,
@@ -1521,6 +2316,7 @@ mod tests {
                             text_content: Some("port: 5244\n".into()),
                             preview_data_url: None,
                             binary_base64: None,
+                            conflict_source_relative_path: None,
                         }],
                     },
                 },
@@ -1740,9 +2536,11 @@ mod tests {
         fs::write(&conflict, b"remote-yaml").unwrap();
         fs::write(&board_conflict, b"{\"boardId\":\"b1\",\"cards\":[]}").unwrap();
 
-        // Simulate external MCP/CLI Agent adding a brand-new guide to boards/b1.json behind desktop's back
+        // Simulate external MCP/CLI Agent adding a brand-new guide AND editing an existing guide on disk
         let agent_md = dir.path().join("guides/agent-added.md");
         fs::write(&agent_md, "# Added by Agent").unwrap();
+        let existing_guide_md = dir.path().join("guides/deploy.md");
+        fs::write(&existing_guide_md, "# Edited by Agent on Disk").unwrap();
         let b1_path = dir.path().join("boards/b1.json");
         let mut b1: BoardDiskFile =
             serde_json::from_str(&fs::read_to_string(&b1_path).unwrap()).unwrap();
@@ -1760,25 +2558,233 @@ mod tests {
         }
         fs::write(&b1_path, serde_json::to_string_pretty(&b1).unwrap()).unwrap();
 
-        // Desktop saves a theme change with its stale pre-Agent snapshot -> MUST preserve Agent's guide AND all conflict copies!
+        // Desktop performs stale save #1, then a READ-ONLY disk load runs (simulating upload-only WebDAV sync
+        // or rejected external scan where frontend did NOT apply disk snapshot), then stale save #2 ->
+        // MUST STILL preserve Agent's new guide AND Agent's edit to deploy.md (P0-B)!
         let mut desktop_snap = snap.clone();
         desktop_snap.theme = "dark".into();
         save_vault_to_disk(dir.path(), &desktop_snap).unwrap();
-        assert_eq!(fs::read(&extra).unwrap(), b"pdf-bytes");
-        assert_eq!(fs::read(&conflict).unwrap(), b"remote-yaml");
-        assert!(board_conflict.is_file());
-        assert_eq!(fs::read_to_string(&agent_md).unwrap(), "# Added by Agent");
 
         let cfg = DeviceConfig {
             vault_root_path: Some(dir.path().to_string_lossy().into_owned()),
             ..Default::default()
         };
+        let _readonly_after_upload_sync = load_vault_from_disk_readonly(dir.path(), &cfg).unwrap();
+
+        desktop_snap.theme = "system".into();
+        save_vault_to_disk(dir.path(), &desktop_snap).unwrap();
+
+        assert_eq!(fs::read(&extra).unwrap(), b"pdf-bytes");
+        assert_eq!(fs::read(&conflict).unwrap(), b"remote-yaml");
+        assert!(board_conflict.is_file());
+        assert_eq!(fs::read_to_string(&agent_md).unwrap(), "# Added by Agent");
+        assert_eq!(
+            fs::read_to_string(&existing_guide_md).unwrap(),
+            "# Edited by Agent on Disk"
+        );
+
         let reloaded = load_vault_from_disk(dir.path(), &cfg).unwrap();
         if let BentoCard::Guide { data, .. } = &reloaded.cards[0] {
             assert!(data.guides.iter().any(|g| g.id == "g-agent-1"));
+            assert_eq!(data.guides[0].markdown, "# Edited by Agent on Disk");
         } else {
             panic!("expected Guide card");
         }
+
+        // Verify verify_vault_completeness_on_disk rejects a vault missing a referenced guide
+        let incomplete_dir = tempdir().unwrap();
+        let snap_inc = sample_snapshot(incomplete_dir.path());
+        save_vault_to_disk(incomplete_dir.path(), &snap_inc).unwrap();
+        verify_vault_completeness_on_disk(incomplete_dir.path()).unwrap();
+        fs::remove_file(incomplete_dir.path().join("guides/deploy.md")).unwrap();
+        assert!(verify_vault_completeness_on_disk(incomplete_dir.path()).is_err());
+
+        // Verify commit_staged_vault_pull commits manifest inside transaction AND rolls back all files on failure (P1-1 / P1-2)
+        let staging_dir = tempdir().unwrap();
+        let target_dir = tempdir().unwrap();
+        let snap_stg = sample_snapshot(staging_dir.path());
+        save_vault_to_disk(staging_dir.path(), &snap_stg).unwrap();
+        fs::remove_file(staging_dir.path().join("vault.json")).unwrap();
+        let rels = vec![
+            "guides/deploy.md".to_string(),
+            "boards/b1.json".to_string(),
+            "vault.json".to_string(),
+        ];
+        let mut stg_manifest = SyncManifest {
+            version: 1,
+            ..Default::default()
+        };
+        assert!(commit_staged_vault_pull(
+            staging_dir.path(),
+            target_dir.path(),
+            &rels,
+            &mut stg_manifest
+        )
+        .is_err());
+        assert!(!target_dir.path().join("guides/deploy.md").exists());
+        assert!(!target_dir.path().join("boards/b1.json").exists());
+        assert!(!manifest_path(target_dir.path()).exists());
+        assert!(!target_dir.path().join("vault.json").exists());
+
+        // Verify P0-C (Shortcuts item preservation + Cheatsheet 3-way row merge) & P0-D (6 MiB conflictSourceRelativePath copy)
+        let merge_dir = tempdir().unwrap();
+        let mut m_snap = sample_snapshot(merge_dir.path());
+        m_snap.cards.push(BentoCard::Shortcuts {
+            id: "c-sc".into(),
+            board_id: "b1".into(),
+            title: "快捷".into(),
+            subtitle: None,
+            icon: "Zap".into(),
+            accent: "amber".into(),
+            tags: vec![],
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            desktop_layout: DesktopGridRect { x: 0, y: 3, w: 6, h: 2 },
+            mobile_layout: MobileGridItem { order: 2, col_span: 2, height: "compact".into() },
+            data: crate::models::ShortcutsCardData {
+                items: vec![crate::models::ShortcutItem {
+                    id: "sc-1".into(),
+                    kind: "snippet".into(),
+                    label: "初始".into(),
+                    value: "echo 1".into(),
+                    note: None,
+                    icon: None,
+                    tags: None,
+                }],
+            },
+        });
+        m_snap.cards.push(BentoCard::Cheatsheet {
+            id: "c-tbl".into(),
+            board_id: "b1".into(),
+            title: "速查".into(),
+            subtitle: None,
+            icon: "Table".into(),
+            accent: "emerald".into(),
+            tags: vec![],
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            desktop_layout: DesktopGridRect { x: 6, y: 3, w: 6, h: 2 },
+            mobile_layout: MobileGridItem { order: 3, col_span: 2, height: "regular".into() },
+            data: crate::models::CheatsheetCardData {
+                table_path: "tables/t1.json".into(),
+                view_mode: "table".into(),
+                columns: vec![crate::models::CheatsheetColumn {
+                    id: "k".into(),
+                    label: "项".into(),
+                    copyable: None,
+                    monospace: None,
+                }],
+                rows: vec![crate::models::CheatsheetRow {
+                    id: "r1".into(),
+                    cells: [("k".into(), "base".into())].into_iter().collect(),
+                    note: None,
+                    tags: None,
+                }],
+            },
+        });
+        save_vault_to_disk(merge_dir.path(), &m_snap).unwrap();
+
+        // Simulate Agent adding a shortcut item to existing c-sc AND adding row r-agent to tables/t1.json
+        let mb1_path = merge_dir.path().join("boards/b1.json");
+        let mut mb1: BoardDiskFile =
+            serde_json::from_str(&fs::read_to_string(&mb1_path).unwrap()).unwrap();
+        if let Some(BentoCard::Shortcuts { data, .. }) = mb1.cards.iter_mut().find(|c| matches!(c, BentoCard::Shortcuts { id, .. } if id == "c-sc")) {
+            data.items.push(crate::models::ShortcutItem {
+                id: "sc-agent".into(),
+                kind: "snippet".into(),
+                label: "Agent 快捷项".into(),
+                value: "echo agent".into(),
+                note: None,
+                icon: None,
+                tags: None,
+            });
+        }
+        fs::write(&mb1_path, serde_json::to_string_pretty(&mb1).unwrap()).unwrap();
+        let mt1_path = merge_dir.path().join("tables/t1.json");
+        let mut mt1: TableDiskFile =
+            serde_json::from_str(&fs::read_to_string(&mt1_path).unwrap()).unwrap();
+        mt1.rows.push(crate::models::CheatsheetRow {
+            id: "r-agent".into(),
+            cells: [("k".into(), "from-agent".into())].into_iter().collect(),
+            note: None,
+            tags: None,
+        });
+        fs::write(&mt1_path, serde_json::to_string_pretty(&mt1).unwrap()).unwrap();
+
+        // Desktop adds row r-desktop to the SAME table AND materializes a 6 MiB non-inlined conflict copy!
+        let big_remote = vec![b'Z'; 6 * 1024 * 1024];
+        fs::write(merge_dir.path().join("files/params/app.yaml"), &big_remote).unwrap();
+        let mut m_desktop = m_snap.clone();
+        if let Some(BentoCard::Cheatsheet { data, .. }) = m_desktop.cards.iter_mut().find(|c| matches!(c, BentoCard::Cheatsheet { id, .. } if id == "c-tbl")) {
+            data.rows.push(crate::models::CheatsheetRow {
+                id: "r-desktop".into(),
+                cells: [("k".into(), "from-desktop".into())].into_iter().collect(),
+                note: None,
+                tags: None,
+            });
+        }
+        if let Some(BentoCard::FileVault { data, .. }) = m_desktop.cards.iter_mut().find(|c| matches!(c, BentoCard::FileVault { id, .. } if id == "c-files")) {
+            data.files[0].text_content = Some("local-small-overwrite\n".into());
+            data.files.push(VaultFileItem {
+                id: "f1-conflict".into(),
+                name: "app.conflict-remote-1.yaml".into(),
+                relative_path: "files/params/app.conflict-remote-1.yaml".into(),
+                extension: "yaml".into(),
+                category: "config".into(),
+                mime_type: "application/x-yaml".into(),
+                size_bytes: big_remote.len() as u64,
+                note: "conflict".into(),
+                tags: vec!["冲突副本".into()],
+                updated_at: now_iso(),
+                sync_state: "synced".into(),
+                pinned_offline: false,
+                pinned_top: Some(false),
+                open_count: Some(0),
+                last_opened_at: None,
+                text_content: None,
+                preview_data_url: None,
+                binary_base64: None,
+                conflict_source_relative_path: Some("files/params/app.yaml".into()),
+            });
+        }
+        save_vault_to_disk(merge_dir.path(), &m_desktop).unwrap();
+
+        let m_cfg = DeviceConfig {
+            vault_root_path: Some(merge_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let m_reloaded = load_vault_from_disk(merge_dir.path(), &m_cfg).unwrap();
+        // 1. Agent's shortcut item survived!
+        let sc_card = m_reloaded.cards.iter().find(|c| matches!(c, BentoCard::Shortcuts { id, .. } if id == "c-sc")).unwrap();
+        if let BentoCard::Shortcuts { data, .. } = sc_card {
+            assert!(data.items.iter().any(|i| i.id == "sc-agent"));
+        }
+        // 2. BOTH r-agent and r-desktop survived in tables/t1.json!
+        let tbl_card = m_reloaded.cards.iter().find(|c| matches!(c, BentoCard::Cheatsheet { id, .. } if id == "c-tbl")).unwrap();
+        if let BentoCard::Cheatsheet { data, .. } = tbl_card {
+            assert!(data.rows.iter().any(|r| r.id == "r-agent"));
+            assert!(data.rows.iter().any(|r| r.id == "r-desktop"));
+        }
+        // 3. 6 MiB remote bytes were copied into app.conflict-remote-1.yaml BEFORE app.yaml was overwritten!
+        assert_eq!(
+            fs::read_to_string(merge_dir.path().join("files/params/app.yaml")).unwrap(),
+            "local-small-overwrite\n"
+        );
+        assert_eq!(
+            fs::metadata(merge_dir.path().join("files/params/app.conflict-remote-1.yaml"))
+                .unwrap()
+                .len(),
+            big_remote.len() as u64
+        );
+
+        let guide_path = merge_dir.path().join("guides/deploy.md");
+        let before = fs::read(&guide_path).unwrap();
+        fs::write(&mt1_path, "{broken").unwrap();
+        if let BentoCard::Guide { data, .. } = &mut m_desktop.cards[0] {
+            data.guides[0].markdown = "# do not publish".into();
+        }
+        assert!(save_vault_to_disk(merge_dir.path(), &m_desktop).is_err());
+        assert_eq!(fs::read(guide_path).unwrap(), before);
 
         // Corrupting boards/b1.json must make BOTH load and save fail strictly instead of wiping files
         fs::write(&b1_path, "{ invalid json").unwrap();

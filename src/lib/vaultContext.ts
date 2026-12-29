@@ -9,10 +9,16 @@ export type Page =
   | { kind: 'expand'; id: string }
   | { kind: 'detail'; id: string; item?: string; from?: Page | null };
 
+export interface ExternalSnapshotGuard {
+  rev: number;
+  root: string;
+}
+
 interface Workspace {
   vault: VaultSnapshot;
   change: (edit: (current: VaultSnapshot) => VaultSnapshot) => void;
-  applyExternalSnapshot: (next: VaultSnapshot) => void;
+  applyExternalSnapshot: (next: VaultSnapshot, guard?: ExternalSnapshotGuard) => boolean;
+  captureExternalGuard: () => ExternalSnapshotGuard | null;
   replaceVault: (next: VaultSnapshot) => void;
   canAcceptExternalReload: () => boolean;
   ensurePersistedBeforeUpdate: () => Promise<boolean>;

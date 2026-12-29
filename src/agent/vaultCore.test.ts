@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   normalizeRelPath,
+  loadVaultSnapshotFromDisk,
   saveVaultSnapshotNonDestructive,
   VaultAgentCore,
 } from '@/agent/vaultCore';
@@ -28,6 +29,106 @@ afterEach(() => {
 });
 
 describe('VaultAgentCore (MCP + CLI shared engine)', () => {
+  it('rejects unregistered import and text targets and respects the desktop writer lock', () => {
+    const dir = createTempVaultDir();
+    const core = new VaultAgentCore(dir);
+    const cardId = 'card-overview-files';
+    const sourcePath = path.join(dir, 'free.txt');
+    const target = path.join(dir, 'files/core-params/free.txt');
+    fs.writeFileSync(sourcePath, 'import');
+    fs.writeFileSync(target, 'unregistered');
+    expect(() => core.importLocalFile({ cardId, sourcePath })).toThrow(/未登记/);
+    expect(() => core.upsertTextFile({ cardId, name: 'free.txt', content: 'text' })).toThrow(/未登记/);
+    expect(fs.readFileSync(target, 'utf8')).toBe('unregistered');
+    const lock = path.join(dir, '.bentovault/write.lock');
+    fs.writeFileSync(lock, 'desktop', { flag: 'wx' });
+    expect(() => core.upsertTextFile({ cardId, name: 'new.txt', content: 'new' })).toThrow(/正在写入/);
+    expect(fs.existsSync(path.join(dir, 'files/core-params/new.txt'))).toBe(false);
+    expect(fs.readFileSync(lock, 'utf8')).toBe('desktop');
+  });
+
+  it('preflights metadata again before publishing imported bytes', () => {
+    const dir = createTempVaultDir();
+    const core = new VaultAgentCore(dir);
+    const cardId = 'card-overview-files';
+    const sourcePath = path.join(dir, 'sample.bin');
+    fs.writeFileSync(sourcePath, 'original');
+    const { file } = core.importLocalFile({ cardId, sourcePath });
+    fs.writeFileSync(sourcePath, 'replacement');
+    const board = path.join(dir, 'boards/board-overview.json');
+    const read = fs.readFileSync;
+    let reads = 0;
+    const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((p: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+      if (p === board && ++reads === 2) fs.writeFileSync(board, '{bad');
+      return Reflect.apply(read, fs, [p, ...args]);
+    }) as typeof fs.readFileSync);
+    try {
+      expect(() => core.importLocalFile({ cardId, sourcePath })).toThrow(/看板文件 JSON 损坏/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readFileSync(path.join(dir, file.relativePath), 'utf8')).toBe('original');
+  });
+
+  it('validates JSON before publishing any guide and preserves concurrently updated tags', () => {
+    const dir = createTempVaultDir();
+    const base = loadVaultSnapshotFromDisk(dir);
+    const next = structuredClone(base);
+    const card = next.cards.find(c => c.id === 'card-overview-guide');
+    if (card?.type !== 'guide') throw new Error('missing guide');
+    const guide = card.data.guides[0];
+    const body = path.join(dir, guide.filePath);
+    const previous = fs.readFileSync(body, 'utf8');
+    guide.markdown = '# agent';
+    guide.title = 'Agent title';
+    const board = path.join(dir, 'boards/board-overview.json');
+    const data = JSON.parse(fs.readFileSync(board, 'utf8'));
+    fs.writeFileSync(board, '{bad');
+    expect(() => saveVaultSnapshotNonDestructive(dir, next, base)).toThrow(/看板文件 JSON 损坏/);
+    expect(fs.readFileSync(body, 'utf8')).toBe(previous);
+    data.cards.find((c: { id: string }) => c.id === card.id).data.guides[0].tags = ['desktop'];
+    fs.writeFileSync(board, JSON.stringify(data));
+    const table = path.join(dir, 'tables/homelab-services.json');
+    const previousTable = fs.readFileSync(table, 'utf8');
+    fs.writeFileSync(table, '{}');
+    expect(() => saveVaultSnapshotNonDestructive(dir, next, base)).toThrow(/速查表 JSON 损坏/);
+    expect(fs.readFileSync(body, 'utf8')).toBe(previous);
+    fs.writeFileSync(table, previousTable);
+    saveVaultSnapshotNonDestructive(dir, next, base);
+    const merged = loadVaultSnapshotFromDisk(dir).cards.find(c => c.id === card.id);
+    if (merged?.type !== 'guide') throw new Error('missing guide');
+    expect(merged.data.guides[0]).toMatchObject({ title: 'Agent title', tags: ['desktop'], markdown: '# agent' });
+  });
+
+  it('preserves two insertions with the same ID and detects a new edit after reading a table', () => {
+    const dir = createTempVaultDir();
+    const base = loadVaultSnapshotFromDisk(dir);
+    const next = structuredClone(base);
+    const card = next.cards.find(c => c.id === 'card-overview-cheatsheet');
+    if (card?.type !== 'cheatsheet') throw new Error('missing table');
+    const table = path.join(dir, card.data.tablePath);
+    const original = JSON.parse(fs.readFileSync(table, 'utf8'));
+    card.data.rows.push({ id: 'shared', cells: { name: 'agent' } });
+    original.rows.push({ id: 'shared', cells: { name: 'desktop' } });
+    const changed = JSON.stringify(original);
+    const read = fs.readFileSync;
+    let reads = 0;
+    const spy = vi.spyOn(fs, 'readFileSync').mockImplementation(((p: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+      if (p === table && ++reads === 2) fs.writeFileSync(table, changed);
+      return Reflect.apply(read, fs, [p, ...args]);
+    }) as typeof fs.readFileSync);
+    try {
+      expect(() => saveVaultSnapshotNonDestructive(dir, next, base)).toThrow(/提交前/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readFileSync(table, 'utf8')).toBe(changed);
+    saveVaultSnapshotNonDestructive(dir, next, base);
+    const rows = JSON.parse(fs.readFileSync(table, 'utf8')).rows as typeof card.data.rows;
+    expect(rows.map(row => row.cells.name)).toEqual(expect.arrayContaining(['desktop', 'agent']));
+    expect(new Set(rows.map(row => row.id)).size).toBe(rows.length);
+  });
+
   it('reads vault overview, searches metadata, and creates boards & Bento cards cleanly', () => {
     const dir = createTempVaultDir();
     const core = new VaultAgentCore(dir);
@@ -219,5 +320,122 @@ describe('VaultAgentCore (MCP + CLI shared engine)', () => {
     expect(() => core.createBoard({ name: '不应该成功写入' })).toThrow(/速查表文件 JSON 损坏/);
     // The original partially-written cheatsheet file on disk must remain untouched!
     expect(fs.readFileSync(tblPath, 'utf8')).toBe(brokenRaw);
+  });
+
+  it('preserves concurrent Desktop edits to untouched guides and cards during Agent writes (P0-3 reverse)', () => {
+    const dir = createTempVaultDir();
+    const baseSnap = createSeedVault();
+    baseSnap.vaultRootPath = dir;
+    const baseGuideCard = baseSnap.cards.find((c) => c.id === 'card-overview-guide')!;
+    if (baseGuideCard.type !== 'guide') throw new Error('expected guide card');
+    const firstGuidePath = path.join(dir, baseGuideCard.data.guides[0].filePath);
+    const secondGuidePath = path.join(dir, baseGuideCard.data.guides[1].filePath);
+    const diskBoardPath = path.join(dir, 'boards', 'board-overview.json');
+
+    // Agent prepares an edit to the first guide ONLY (based on baseSnap)
+    const agentSnap = structuredClone(baseSnap);
+    const guideCard = agentSnap.cards.find((c) => c.id === 'card-overview-guide')!;
+    if (guideCard.type !== 'guide') throw new Error('expected guide card');
+    guideCard.data.guides[0].markdown = '# Agent 修改了第一篇攻略';
+
+    // Desktop concurrently edits the second guide AND adds a new shortcut card to board-overview.json
+    fs.writeFileSync(secondGuidePath, '# 桌面端并发编辑的第二篇攻略', 'utf8');
+    const diskBoard = JSON.parse(fs.readFileSync(diskBoardPath, 'utf8'));
+    diskBoard.cards.push({
+      id: 'card-desktop-concurrent',
+      boardId: 'board-overview',
+      type: 'shortcuts',
+      title: '桌面端并发新建卡片',
+      icon: 'Zap',
+      accent: 'amber',
+      tags: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      desktopLayout: { x: 0, y: 6, w: 6, h: 2 },
+      mobileLayout: { order: 9, colSpan: 2, height: 'compact' },
+      data: { items: [] },
+    });
+    fs.writeFileSync(diskBoardPath, JSON.stringify(diskBoard, null, 2), 'utf8');
+
+    // Agent commits with its loaded baseline -> MUST keep Desktop's second guide AND card-desktop-concurrent!
+    saveVaultSnapshotNonDestructive(dir, agentSnap, baseSnap);
+
+    expect(fs.readFileSync(firstGuidePath, 'utf8')).toBe('# Agent 修改了第一篇攻略');
+    expect(fs.readFileSync(secondGuidePath, 'utf8')).toBe('# 桌面端并发编辑的第二篇攻略');
+    const mergedBoard = JSON.parse(fs.readFileSync(diskBoardPath, 'utf8'));
+    expect(
+      mergedBoard.cards.some((c: { id: string }) => c.id === 'card-desktop-concurrent'),
+    ).toBe(true);
+  });
+
+  it('3-way merges same-table concurrent rows, preserves same-guide conflicts, and aborts on post-load JSON corruption (P0-C)', () => {
+    const dir = createTempVaultDir();
+    const baseSnap = createSeedVault();
+    baseSnap.vaultRootPath = dir;
+
+    const sheetCard = baseSnap.cards.find((c) => c.id === 'card-overview-cheatsheet')!;
+    if (sheetCard.type !== 'cheatsheet') throw new Error('expected cheatsheet card');
+    const tblPath = path.join(dir, sheetCard.data.tablePath);
+    const guideCard = baseSnap.cards.find((c) => c.id === 'card-overview-guide')!;
+    if (guideCard.type !== 'guide') throw new Error('expected guide card');
+    const guidePath = path.join(dir, guideCard.data.guides[0].filePath);
+
+    // 1. Desktop concurrently appends row 'row-desktop' to the table AND edits guide[0]
+    const diskTbl = JSON.parse(fs.readFileSync(tblPath, 'utf8'));
+    diskTbl.rows.push({ id: 'row-desktop', cells: { name: 'Desktop Row' } });
+    fs.writeFileSync(tblPath, JSON.stringify(diskTbl, null, 2), 'utf8');
+    fs.writeFileSync(guidePath, '# Desktop concurrent edit', 'utf8');
+
+    // Agent (from stale baseSnap) appends row 'row-agent' to the SAME table AND edits SAME guide[0]
+    const agentSnap = structuredClone(baseSnap);
+    const agentSheet = agentSnap.cards.find((c) => c.id === 'card-overview-cheatsheet')!;
+    if (agentSheet.type !== 'cheatsheet') throw new Error('expected cheatsheet');
+    agentSheet.data.rows.push({ id: 'row-agent', cells: { name: 'Agent Row' } });
+    const agentGuide = agentSnap.cards.find((c) => c.id === 'card-overview-guide')!;
+    if (agentGuide.type !== 'guide') throw new Error('expected guide');
+    agentGuide.data.guides[0].markdown = '# Agent concurrent edit';
+
+    saveVaultSnapshotNonDestructive(dir, agentSnap, baseSnap);
+
+    // BOTH 'row-desktop' AND 'row-agent' MUST survive!
+    const mergedTbl = JSON.parse(fs.readFileSync(tblPath, 'utf8'));
+    const rowIds = mergedTbl.rows.map((r: { id: string }) => r.id);
+    expect(rowIds).toContain('row-desktop');
+    expect(rowIds).toContain('row-agent');
+
+    // Same-guide concurrent edit MUST preserve Desktop's content as a conflict copy!
+    expect(fs.readFileSync(guidePath, 'utf8')).toBe('# Agent concurrent edit');
+    const mergedBoard = JSON.parse(
+      fs.readFileSync(path.join(dir, 'boards', 'board-overview.json'), 'utf8'),
+    );
+    const mergedGuideCard = mergedBoard.cards.find(
+      (c: { id: string }) => c.id === 'card-overview-guide',
+    );
+    const conflictGuide = mergedGuideCard.data.guides.find((g: { filePath: string }) =>
+      g.filePath.includes('.conflict-local-'),
+    );
+    expect(conflictGuide).toBeDefined();
+    expect(fs.readFileSync(path.join(dir, conflictGuide.filePath), 'utf8')).toBe(
+      '# Desktop concurrent edit',
+    );
+
+    // 2. Corrupting vault.json or board JSON AFTER load MUST throw instead of overwriting!
+    const corruptBoardPath = path.join(dir, 'boards', 'board-overview.json');
+    fs.writeFileSync(corruptBoardPath, '{ broken-board', 'utf8');
+    const agentSnap2 = structuredClone(baseSnap);
+    agentSnap2.cards.find((c) => c.id === 'card-overview-shortcuts')!.title = '尝试写坏看板';
+    expect(() => saveVaultSnapshotNonDestructive(dir, agentSnap2, baseSnap)).toThrow(
+      /看板文件 JSON 损坏/,
+    );
+    expect(fs.readFileSync(corruptBoardPath, 'utf8')).toBe('{ broken-board');
+
+    const corruptMetaPath = path.join(dir, 'vault.json');
+    fs.writeFileSync(corruptMetaPath, '{ broken-meta', 'utf8');
+    const agentSnap3 = structuredClone(baseSnap);
+    agentSnap3.theme = 'dark';
+    expect(() => saveVaultSnapshotNonDestructive(dir, agentSnap3, baseSnap)).toThrow(
+      /vault\.json 损坏/,
+    );
+    expect(fs.readFileSync(corruptMetaPath, 'utf8')).toBe('{ broken-meta');
   });
 });
