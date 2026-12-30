@@ -142,7 +142,7 @@ export function Onboarding({
           {isAndroid ? (
             <>
               Android 端将使用应用专属持久化目录保存明文仓库（<code>.md</code> / <code>.json</code>{' '}
-              与原始归档文件），可直接选择新建仓库、载入演示模板或连接 WebDAV 与桌面端三端同步。
+              与原始归档文件），可直接选择新建仓库、载入演示仓库或连接 WebDAV 与桌面端三端同步。
             </>
           ) : (
             <>
@@ -206,7 +206,7 @@ export function Onboarding({
                 onClick={() => setMode('demo')}
               >
                 <Sparkles size={18} />
-                <b>载入演示模板</b>
+                <b>载入演示仓库</b>
                 <small>内置 4 大看板、攻略与参数样例</small>
               </button>
               <button

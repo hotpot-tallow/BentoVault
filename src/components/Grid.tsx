@@ -6,6 +6,7 @@ import {
   Ellipsis,
   FolderInput,
   GripVertical,
+  LayoutGrid,
   Pencil,
   Plus,
   Search,
@@ -482,8 +483,16 @@ export function Grid({ edit }: { edit: boolean }) {
   if (!ordered.length)
     return (
       <div className="blank">
-        <Empty label="添加模块" action={() => open({ kind: 'card' })}>
+        <Empty>
           这个看板还是空的
+          <div className="line wrap justify-center">
+            <button className="btn primary" onClick={() => open({ kind: 'card' })}>
+              <Plus />添加模块
+            </button>
+            <button className="btn" onClick={() => open({ kind: 'applyTemplate', id: vault.activeBoardId })}>
+              <LayoutGrid />套用看板模板
+            </button>
+          </div>
         </Empty>
       </div>
     );

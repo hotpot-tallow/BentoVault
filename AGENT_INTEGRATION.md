@@ -47,7 +47,7 @@ npm run build:agent
 | :--- | :--- |
 | `vault_info` | 查看仓库路径、全部看板、卡片 ID、模块类型与标签 |
 | `vault_search` | 轻量元数据索引搜索（标题、文件名、标签、备注、速查表） |
-| `board_create` | 新建看板页签 |
+| `board_create` | 新建空白看板或套用看板模板创建看板 |
 | `card_create` | 在指定看板自动无碰撞排版新增 Bento 模块（攻略 / 速查表 / 文件库 / 快捷指令） |
 | `guide_read` | 读取单篇攻略正文与已关联文件 |
 | `guide_upsert` | 新建、更新或追加一篇 `.md` 攻略笔记 |
@@ -60,11 +60,21 @@ npm run build:agent
 
 ---
 
+### 使用看板模板
+
+`board_create` 的 `templateId` 和 CLI 的 `--template` 支持 `overview` 首页总览、`homelab` 家庭机房、`project` 项目工作台、`adventure` 冒险手记、`research` 论文研读台、`oncall` 值班工具箱。
+
+指定模板后可省略名称，默认只创建空白骨架。传入 `{"templateId":"overview","withExamples":true}` 或添加 `--with-examples` 可附带示例内容。创建后的看板与模板相互独立。省略模板时需提供名称，仅创建空白看板。
+
 ## 三、CLI 命令行用法示例
 
 ```powershell
 # 查看仓库概览与所有卡片 ID
 npm run cli -- info
+
+# 以默认名称创建空白骨架，或自定义名称并附带示例内容
+npm run cli -- create-board --template homelab
+npm run cli -- create-board --template overview --name "我的工作台" --with-examples
 
 # 搜索参数文件
 npm run cli -- search compose-home-nas --type fileVault

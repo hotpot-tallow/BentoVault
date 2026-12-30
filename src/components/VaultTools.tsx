@@ -260,8 +260,8 @@ export function Settings() {
     if (
       !confirm(
         mock
-          ? '将清除本浏览器中的所有看板、攻略、文件与设置，并恢复演示数据。此操作无法撤销，确定重置？'
-          : '将覆盖当前本地仓库目录中的看板、攻略与配置，并恢复演示数据（为保护远端数据，重置后将自动暂停 WebDAV 同步）。此操作无法撤销，确定重置？',
+          ? '将清除本浏览器中的所有看板、攻略、文件与设置，并恢复演示仓库。此操作无法撤销，确定重置？'
+          : '将覆盖当前本地仓库目录中的看板、攻略与配置，并恢复演示仓库（为保护远端数据，重置后将自动暂停 WebDAV 同步）。此操作无法撤销，确定重置？',
       )
     )
       return;
@@ -270,7 +270,7 @@ export function Settings() {
       const seed = await vaultService.resetToDemo();
       replaceVault(seed);
       open(null);
-      notify(mock ? '演示数据已恢复' : '演示数据已恢复（已暂停 WebDAV 同步以保护远端文件）');
+      notify(mock ? '演示仓库已恢复' : '演示仓库已恢复（已暂停 WebDAV 同步以保护远端文件）');
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);
       notify(
@@ -304,7 +304,7 @@ export function Settings() {
         <>
           <button className="btn danger" onClick={reset} disabled={resetting}>
             <RotateCcw />
-            重置演示数据
+            重置为演示仓库
           </button>
           <div className="spacer" />
           <button className="btn primary" disabled={invalid || resetting} onClick={save}>

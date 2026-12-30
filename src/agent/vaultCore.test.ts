@@ -29,6 +29,68 @@ afterEach(() => {
 });
 
 describe('VaultAgentCore (MCP + CLI shared engine)', () => {
+  it('creates a detached homelab skeleton and reloads the empty table and modules', () => {
+    const dir = createTempVaultDir();
+    const core = new VaultAgentCore(dir);
+    const board = core.createBoard({ templateId: 'homelab' });
+    expect(board).toMatchObject({ name: '家庭机房', icon: 'Server', order: 4, createdCards: 4 });
+    const reloaded = core.listBoards().find((b) => b.id === board.id)!;
+    expect(reloaded.cards.map((c) => c.itemCount)).toEqual([0, 0, 0, 0]);
+    const disk = loadVaultSnapshotFromDisk(dir);
+    const cards = disk.cards.filter((c) => c.boardId === board.id);
+    expect(cards.map((c) => c.title)).toEqual(['设备与端口', '配置快照', '管理入口', '维护手册']);
+    expect(disk.boards.at(-1)).not.toHaveProperty('templateId');
+    expect(disk.boards.at(-1)).not.toHaveProperty('createdCards');
+    const table = JSON.parse(fs.readFileSync(path.join(dir, 'tables', cards[0].id + '.json'), 'utf8'));
+    expect(table.rows).toEqual([]);
+    expect(table.columns).toHaveLength(4);
+    expect(cards[1].data).toMatchObject({ folderPath: 'files/' + cards[1].id, files: [] });
+  });
+
+  it('persists the overview starter files, Markdown and tables and reloads their contents', () => {
+    const dir = createTempVaultDir();
+    const core = new VaultAgentCore(dir);
+    const board = core.createBoard({ templateId: 'overview', withExamples: true });
+    expect(board).toMatchObject({ name: '首页总览', createdCards: 4 });
+    const reloaded = core.listBoards().find((b) => b.id === board.id)!;
+    expect(reloaded.cards).toHaveLength(4);
+    expect(reloaded.cards.every((c) => c.itemCount > 0)).toBe(true);
+    const cards = loadVaultSnapshotFromDisk(dir).cards.filter((c) => c.boardId === board.id);
+    expect(cards.map((c) => c.type)).toEqual(['guide', 'fileVault', 'cheatsheet', 'shortcuts']);
+    for (const card of cards) {
+      if (card.type === 'guide') {
+        for (const guide of card.data.guides) {
+          const text = fs.readFileSync(path.join(dir, guide.filePath), 'utf8');
+          expect(text).toContain(guide.title);
+          expect(text).toBe(guide.markdown);
+          expect(guide.filePath).toBe('guides/' + guide.id + '.md');
+        }
+      } else if (card.type === 'fileVault') {
+        for (const file of card.data.files) {
+          const bytes = fs.readFileSync(path.join(dir, file.relativePath));
+          expect(bytes.length).toBeGreaterThan(0);
+          expect(bytes.length).toBe(file.sizeBytes);
+          expect(bytes.toString('utf8')).toBe(file.textContent);
+          expect(file.relativePath).toBe('files/' + card.id + '/' + file.name);
+        }
+      } else if (card.type === 'cheatsheet') {
+        const table = JSON.parse(fs.readFileSync(path.join(dir, card.data.tablePath), 'utf8'));
+        expect(table).toEqual({ viewMode: 'table', columns: card.data.columns, rows: card.data.rows });
+        expect(table.rows[0].cells.addr).toBe('192.168.10.1');
+      }
+    }
+  });
+
+  it('rejects unknown templates and missing names and respects explicit board fields', () => {
+    const core = new VaultAgentCore(createTempVaultDir());
+    expect(() => core.createBoard({ name: ' ' })).toThrow('看板名称不能为空');
+    expect(() => core.createBoard({ templateId: 'constructor' as never })).toThrow('未知看板模板');
+    expect(core.listBoards()).toHaveLength(4);
+    const board = core.createBoard({ templateId: 'project', name: ' ', description: '', icon: 'Star' });
+    expect(board).toMatchObject({ name: '项目工作台', description: '', icon: 'Star' });
+    expect(core.createBoard({ name: '空白' })).not.toHaveProperty('createdCards');
+  });
+
   it('rejects unregistered import and text targets and respects the desktop writer lock', () => {
     const dir = createTempVaultDir();
     const core = new VaultAgentCore(dir);

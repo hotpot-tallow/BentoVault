@@ -298,6 +298,18 @@ button.chosen,
   width: min(1380px, 92%);
   margin-inline: auto;
 }
+.app:not(.narrow),
+.app:not(.narrow) > main.shell {
+  display: flex;
+  flex-direction: column;
+}
+.app:not(.narrow) > main.shell {
+  flex: 1 0 auto;
+}
+.app:not(.narrow) main.shell > :is(.blank, .bento) {
+  flex: none;
+  margin-bottom: 22px;
+}
 .topbar {
   background: color-mix(in srgb, var(--surface) 96%, transparent);
   border-bottom: 1px solid var(--line);
@@ -477,15 +489,20 @@ h1 {
   width: 17px;
   height: 17px;
 }
-footer.line {
-  padding: 18px 2px 24px;
+main.shell > footer.line {
+  margin-top: auto;
+  border-top: 1px solid var(--hair);
+  padding: 14px 2px 18px;
   color: var(--muted);
   font-size: 12px;
 }
-footer span {
+main.shell > footer.line span {
   display: flex;
   align-items: center;
   gap: 7px;
+}
+main.shell > footer.line span:last-child {
+  flex: none;
 }
 .spin {
   animation: spin 1s linear infinite;

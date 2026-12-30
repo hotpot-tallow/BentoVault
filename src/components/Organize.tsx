@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { ArrowDown, ArrowUp, Check, Plus, Trash2 } from 'lucide-react';
 import { createId } from '@/lib/utils';
+import { getBoardTemplate, instantiateBoardTemplate, type BoardTemplateId } from '@/data/boardTemplates';
+import { BoardTemplatePicker } from './BoardTemplatePicker';
 import { heights, nextLayout, sizes } from '@/lib/layout';
-import type { BentoCard, Board, CardAccent, MobileGridItem, ModuleType } from '@/types/vault';
+import type { BentoCard, CardAccent, MobileGridItem, ModuleType } from '@/types/vault';
 import {
   accentStyle,
   accents,
@@ -21,9 +23,13 @@ import {
 export function BoardEditor({ id }: { id?: string }) {
   const { vault, open, change } = useVault();
   const current = vault.boards.find((b) => b.id === id);
-  const [name, setName] = useState(current?.name ?? '');
-  const [icon, setIcon] = useState(current?.icon ?? 'LayoutGrid');
-  const [description, setDescription] = useState(current?.description ?? '');
+  const [templateId, selectTemplate] = useState<BoardTemplateId>();
+  const [withExamples, setExamples] = useState(false);
+  const defaults = current ?? (templateId && getBoardTemplate(templateId));
+  // Undefined follows the selected template. Even an explicitly cleared field stays edited.
+  const [name = defaults?.name ?? '', setName] = useState<string>();
+  const [icon = defaults?.icon ?? 'LayoutGrid', setIcon] = useState<string>();
+  const [description = defaults?.description ?? '', setDescription] = useState<string>();
   const [boards, setBoards] = useState([...vault.boards].sort((a, b) => a.order - b.order));
   function shift(i: number, d: number) {
     const copy = [...boards];
@@ -32,21 +38,28 @@ export function BoardEditor({ id }: { id?: string }) {
   }
   function submit() {
     if (!name.trim()) return;
-    const board: Board = {
-      id: current?.id ?? createId('board'),
-      name: name.trim(),
-      icon,
-      description,
-      order: current?.order ?? boards.length,
-      createdAt: current?.createdAt ?? now(),
-      updatedAt: now(),
-    };
-    const list = current ? boards.map((b) => (b.id === board.id ? board : b)) : [...boards, board];
-    change((s) => ({
-      ...s,
-      boards: list.map((b, order) => ({ ...b, order })),
-      activeBoardId: board.id,
-    }));
+    const fields = { name: name.trim(), icon, description };
+    if (current) {
+      change((s) => ({
+        ...s,
+        boards: boards.map((b, order) => b.id === current.id
+          ? { ...b, ...fields, order, updatedAt: now() } : { ...b, order }),
+        activeBoardId: current.id,
+      }));
+    } else {
+      change((s) => {
+        const order = s.boards.reduce((max, b) => Math.max(max, b.order), -1) + 1;
+        const { board, cards } = templateId
+          ? instantiateBoardTemplate(templateId, { ...fields, order, withExamples })
+          : {
+              board: { ...fields, id: createId('board'), order, createdAt: now(), updatedAt: now() },
+              cards: [],
+            };
+        return {
+          ...s, boards: [...s.boards, board], cards: [...s.cards, ...cards], activeBoardId: board.id,
+        };
+      });
+    }
     open(null);
   }
   function remove() {
@@ -70,6 +83,7 @@ export function BoardEditor({ id }: { id?: string }) {
   return (
     <Modal
       title={current ? '看板设置' : '新建看板'}
+      wide={!current}
       footer={
         <>
           {current && (
@@ -89,10 +103,22 @@ export function BoardEditor({ id }: { id?: string }) {
       }
     >
       <div className="stack">
+        {!current && (
+          <BoardTemplatePicker
+            allowBlank
+            value={templateId}
+            onSelect={(id) => {
+              selectTemplate(id);
+              if (!id) setExamples(false);
+            }}
+            withExamples={withExamples}
+            onExamples={setExamples}
+          />
+        )}
         <label>
           看板名称
           <input
-            data-focus
+            data-focus={current ? true : undefined}
             value={name}
             placeholder="例如，个人知识库"
             onChange={(e) => setName(e.target.value)}

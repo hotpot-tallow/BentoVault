@@ -80,6 +80,31 @@ export function classifyFileByExtension(filename: string): FileCategory {
   return 'binary';
 }
 
+export function inferMimeType(ext: string): string {
+  const map: Record<string, string> = {
+    json: 'application/json',
+    yaml: 'application/x-yaml',
+    yml: 'application/x-yaml',
+    csv: 'text/csv',
+    md: 'text/markdown',
+    txt: 'text/plain',
+    ini: 'text/plain',
+    conf: 'text/plain',
+    toml: 'text/plain',
+    png: 'image/png',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    webp: 'image/webp',
+    svg: 'image/svg+xml',
+    pdf: 'application/pdf',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    zip: 'application/zip',
+    gz: 'application/gzip',
+  };
+  return map[ext] ?? 'application/octet-stream';
+}
+
 export function isEditableTextCategory(category: FileCategory): boolean {
   return category === 'config' || category === 'csv' || category === 'code' || category === 'text';
 }

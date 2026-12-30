@@ -6,9 +6,11 @@ import {
   collectAllVaultFiles,
   formatFileLinkHref,
   getFileExtension,
+  inferMimeType,
   isEditableTextCategory,
   sortVaultFiles,
 } from '@/lib/fileUtils';
+import { instantiateBoardTemplate, type BoardTemplateId } from '@/data/boardTemplates';
 import { nextLayout } from '@/lib/layout';
 import { LightweightSearchIndex } from '@/lib/searchIndex';
 import { createId } from '@/lib/utils';
@@ -226,31 +228,6 @@ function slugifyFileName(title: string, fallbackPrefix: string): string {
     .replace(/^-|-$/g, '')
     .slice(0, 64);
   return cleaned || createId(fallbackPrefix);
-}
-
-function inferMimeType(ext: string): string {
-  const map: Record<string, string> = {
-    json: 'application/json',
-    yaml: 'application/x-yaml',
-    yml: 'application/x-yaml',
-    csv: 'text/csv',
-    md: 'text/markdown',
-    txt: 'text/plain',
-    ini: 'text/plain',
-    conf: 'text/plain',
-    toml: 'text/plain',
-    png: 'image/png',
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    webp: 'image/webp',
-    svg: 'image/svg+xml',
-    pdf: 'application/pdf',
-    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    zip: 'application/zip',
-    gz: 'application/gzip',
-  };
-  return map[ext] ?? 'application/octet-stream';
 }
 
 /**
@@ -890,11 +867,27 @@ export class VaultAgentCore {
     return this.getVaultInfo().boards;
   }
 
-  public createBoard(input: { name: string; icon?: string; description?: string }): Board {
-    const name = input.name.trim();
-    if (!name) throw new Error('看板名称不能为空');
+  public createBoard(input: {
+    name?: string;
+    icon?: string;
+    description?: string;
+    templateId?: BoardTemplateId;
+    withExamples?: boolean;
+  }): Board & { createdCards?: number } {
+    const name = input.name?.trim() ?? '';
+    if (!name && input.templateId === undefined) throw new Error('看板名称不能为空');
     const snap = this.load();
     const maxOrder = snap.boards.reduce((m, b) => Math.max(m, b.order), -1);
+    if (input.templateId !== undefined) {
+      const { board, cards } = instantiateBoardTemplate(input.templateId, {
+        name, icon: input.icon, description: input.description?.trim(),
+        order: maxOrder + 1, withExamples: input.withExamples,
+      });
+      snap.boards.push(board);
+      snap.cards.push(...cards);
+      this.save(snap);
+      return { ...board, createdCards: cards.length };
+    }
     const board: Board = {
       id: createId('board'),
       name,

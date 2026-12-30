@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { boardTemplateIds } from '@/data/boardTemplates';
 import { VaultAgentCore } from '@/agent/vaultCore';
 import type { CardAccent, ModuleType } from '@/types/vault';
 
@@ -36,7 +37,7 @@ function getCore(vaultPath?: string): VaultAgentCore {
 
 const server = new McpServer({
   name: 'bentovault',
-  version: '0.1.2',
+  version: '0.1.3',
 });
 
 server.tool(
@@ -87,14 +88,18 @@ server.tool(
   'board_create',
   '在 BentoVault 中新建一个看板页签（如「项目参数」「AI 工具箱」）。',
   {
-    name: z.string().min(1).describe('看板名称'),
+    name: z.string().optional().describe('看板名称，使用看板模板时可省略'),
+    templateId: z.enum(boardTemplateIds).optional().describe(
+      '看板模板：overview 首页总览、homelab 家庭机房、project 项目工作台、adventure 冒险手记、research 论文研读台、oncall 值班工具箱。省略则创建空白看板。',
+    ),
+    withExamples: z.boolean().optional().describe('附带可编辑的示例内容，默认仅创建空白骨架'),
     icon: z.string().optional().describe('Lucide 图标名，如 LayoutGrid / Cpu / Gamepad2 / Wrench'),
     description: z.string().optional().describe('看板简要说明'),
     vaultPath: z.string().optional(),
   },
-  async ({ name, icon, description, vaultPath }) => {
+  async ({ vaultPath, ...input }) => {
     try {
-      return ok(getCore(vaultPath).createBoard({ name, icon, description }));
+      return ok(getCore(vaultPath).createBoard(input));
     } catch (e) {
       return fail(e);
     }

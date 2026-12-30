@@ -1,4 +1,5 @@
 import type { VaultSnapshot } from '@/types/vault';
+import { EMPTY_BOARD_HINT } from './boardTemplates';
 
 const SAMPLE_WIRING_SVG = `data:image/svg+xml;utf8,${encodeURIComponent(
   `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="440" viewBox="0 0 840 440">
@@ -41,7 +42,7 @@ export function createEmptyVault(rootPath = ''): VaultSnapshot {
         id: 'board-overview',
         name: '首页总览',
         icon: 'LayoutGrid',
-        description: '点击右上角「添加模块」自由拼装你的个人工作台',
+        description: EMPTY_BOARD_HINT,
         order: 0,
         createdAt: created,
         updatedAt: created,

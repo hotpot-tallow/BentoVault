@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { boardTemplateIds } from '@/data/boardTemplates';
 import { VaultAgentCore } from '@/agent/vaultCore';
 import type { CardAccent, ModuleType } from '@/types/vault';
 
@@ -10,7 +11,7 @@ function parseArgs(argv: string[]) {
     if (token.startsWith('--')) {
       const key = token.slice(2);
       const next = argv[i + 1];
-      if (next && !next.startsWith('--')) {
+      if (key !== 'with-examples' && next && !next.startsWith('--')) {
         flags[key] = next;
         i += 1;
       } else {
@@ -47,7 +48,9 @@ function printHelp() {
   info                                   查看仓库路径、看板与全部模块卡片 ID
   boards                                 列出所有看板及卡片树
   search <关键词> [--type guide|fileVault|cheatsheet|shortcuts] [--tag 标签]
-  create-board --name <名称> [--icon 图标] [--desc 说明]
+  create-board [--name <名称>] [--icon 图标] [--desc 说明] [--template <id>] [--with-examples]
+      空白看板须提供名称。看板模板默认创建空白骨架，--with-examples 附带示例内容。
+      模板 ID：overview、homelab、project、adventure、research、oncall
   create-card --board <boardId> --type <类型> --title <标题> [--subtitle 副标题] [--accent 强调色]
   read-guide (--guide <guideId> | --path <guides/xxx.md>)
   upsert-guide --card <cardId> --title <标题> (--markdown <内容> | --markdown-file <路径>) [--guide <id>] [--summary 摘要] [--tags a,b] [--append]
@@ -87,13 +90,18 @@ function main() {
       });
       break;
     }
-    case 'create-board':
+    case 'create-board': {
+      const templateId = boardTemplateIds.find((id) => id === flags.template);
+      if (flags.template !== undefined && !templateId) throw new Error('请指定有效的看板模板 ID');
       result = core.createBoard({
+        templateId,
+        withExamples: flags['with-examples'] === true,
         name: strFlag(flags, 'name') || args[0] || '',
         icon: strFlag(flags, 'icon'),
         description: strFlag(flags, 'desc'),
       });
       break;
+    }
     case 'create-card':
       result = core.createCard({
         boardId: strFlag(flags, 'board') || '',

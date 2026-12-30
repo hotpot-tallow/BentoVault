@@ -5,6 +5,7 @@ import type { BentoCard, VaultSnapshot } from '@/types/vault';
 export type Page =
   | { kind: 'search' | 'settings' | 'conflicts' | 'update' }
   | { kind: 'board'; id?: string }
+  | { kind: 'applyTemplate'; id: string }
   | { kind: 'card'; id?: string }
   | { kind: 'expand'; id: string }
   | { kind: 'detail'; id: string; item?: string; from?: Page | null };
@@ -16,7 +17,7 @@ export interface ExternalSnapshotGuard {
 
 interface Workspace {
   vault: VaultSnapshot;
-  change: (edit: (current: VaultSnapshot) => VaultSnapshot) => void;
+  change: (edit: (current: VaultSnapshot) => VaultSnapshot) => boolean;
   applyExternalSnapshot: (next: VaultSnapshot, guard?: ExternalSnapshotGuard) => boolean;
   captureExternalGuard: () => ExternalSnapshotGuard | null;
   replaceVault: (next: VaultSnapshot) => void;

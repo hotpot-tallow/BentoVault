@@ -24,6 +24,7 @@ import { cn, formatRelativeTime } from '@/lib/utils';
 import { isTauriRuntime, vaultService } from '@/services/mockVaultService';
 import type { Board, BootstrapState, VaultSnapshot } from '@/types/vault';
 import { Grid } from '@/components/Grid';
+import { ApplyTemplateDialog } from '@/components/BoardTemplatePicker';
 import { BoardEditor, CardEditor } from '@/components/Organize';
 import { Onboarding } from '@/components/Onboarding';
 import { UpdateModal } from '@/components/UpdateModal';
@@ -61,6 +62,8 @@ function Dialogs({ page }: { page: Page }) {
       return <SearchPalette />;
     case 'board':
       return <BoardEditor id={page.id} />;
+    case 'applyTemplate':
+      return <ApplyTemplateDialog boardId={page.id} />;
     case 'card':
       return <CardEditor card={vault.cards.find((c) => c.id === page.id)} />;
     case 'expand': {
@@ -232,7 +235,7 @@ function BoardCanvas({
   edit: boolean;
   setEdit: (v: boolean) => void;
 }) {
-  const { mobile, open, vault } = useVault();
+  const { mobile, open } = useVault();
   return (
     <>
       <div className="board-head">
@@ -263,19 +266,6 @@ function BoardCanvas({
         </div>
       </div>
       <Grid key={board.id + String(mobile)} edit={edit} />
-      {!mobile && (
-        <footer className="line">
-          <span>
-            <FolderOpen size={15} />
-            <code>{vault.vaultRootPath}</code>
-          </span>
-          <div className="spacer" />
-          <span>
-            {vaultService.mode === 'browser-mock' ? '浏览器演示 · ' : ''}上次同步{' '}
-            {formatRelativeTime(vault.syncStatus.lastSyncedAt)}
-          </span>
-        </footer>
-      )}
     </>
   );
 }
@@ -316,9 +306,10 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
     const ctrl = controllerRef.current!;
     const prev = ctrl.getLatestSnapshot();
     const next = updater(prev);
-    if (next === prev) return;
+    if (next === prev) return false;
     ctrl.noteUserEdit(next);
     setVaultRaw(next);
+    return true;
   }, []);
 
   const canAcceptExternalReload = useCallback(() => {
@@ -671,6 +662,19 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
             <Tabs compact={narrow} />
           </div>
           {canvas}
+          {!mobile && (
+            <footer className="line">
+              <span>
+                <FolderOpen size={15} />
+                <code>{vault.vaultRootPath}</code>
+              </span>
+              <div className="spacer" />
+              <span>
+                {vaultService.mode === 'browser-mock' ? '浏览器演示 · ' : ''}上次同步{' '}
+                {formatRelativeTime(vault.syncStatus.lastSyncedAt)}
+              </span>
+            </footer>
+          )}
         </main>
         {page && (
           <Suspense fallback={<div className="toast">正在加载编辑器…</div>}>
