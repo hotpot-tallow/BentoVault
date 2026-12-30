@@ -145,6 +145,7 @@ export function Settings() {
     vault,
     open,
     change,
+    confirm,
     applyExternalSnapshot,
     captureExternalGuard,
     replaceVault,
@@ -257,14 +258,15 @@ export function Settings() {
     }
   }
   async function reset() {
-    if (
-      !confirm(
-        mock
-          ? '将清除本浏览器中的所有看板、攻略、文件与设置，并恢复演示仓库。此操作无法撤销，确定重置？'
-          : '将覆盖当前本地仓库目录中的看板、攻略与配置，并恢复演示仓库（为保护远端数据，重置后将自动暂停 WebDAV 同步）。此操作无法撤销，确定重置？',
-      )
-    )
-      return;
+    const ok = await confirm({
+      title: '重置为演示仓库',
+      message: mock
+        ? '将清除本浏览器中的所有看板、攻略、文件与设置，并恢复演示仓库。此操作无法撤销，确定重置？'
+        : '将覆盖当前本地仓库目录中的看板、攻略与配置，并恢复演示仓库（为保护远端数据，重置后将自动暂停 WebDAV 同步）。此操作无法撤销，确定重置？',
+      confirmLabel: '确认重置',
+      tone: 'danger',
+    });
+    if (!ok) return;
     setResetting(true);
     try {
       const seed = await vaultService.resetToDemo();

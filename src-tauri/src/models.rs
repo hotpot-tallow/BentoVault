@@ -436,6 +436,9 @@ pub struct SyncManifest {
     pub last_synced_at: Option<String>,
     #[serde(default)]
     pub files: HashMap<String, ManifestEntry>,
+    /// Explicitly removed cloud-only references, bound to the last seen remote ETag.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pending_remote_deletes: HashMap<String, String>,
     #[serde(default)]
     pub conflicts: Vec<SyncConflictItem>,
 }

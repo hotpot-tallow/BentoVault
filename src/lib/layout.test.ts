@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createSeedVault } from '@/data/seedVault';
-import { intersects, nextLayout, placeDesktop, placeMobile } from './layout';
+import { intersects, nextLayout, placeDesktop, placeMobile, reorderBoards } from './layout';
 const initial = createSeedVault().cards.filter((c) => c.boardId === 'board-overview');
 
 describe('independent Bento grids', () => {
@@ -32,5 +32,34 @@ describe('independent Bento grids', () => {
     result.forEach((c) =>
       expect(c.desktopLayout).toBe(initial.find((v) => v.id === c.id)?.desktopLayout),
     );
+  });
+});
+
+describe('board tab reordering', () => {
+  it('reorders boards forward and backward and normalizes sequential order values', () => {
+    const boards = createSeedVault().boards;
+    const movedLeft = reorderBoards(boards, 'board-gaming', 0);
+    expect(movedLeft.map((b) => b.id)).toEqual([
+      'board-gaming',
+      'board-overview',
+      'board-hardware',
+      'board-toolbox',
+    ]);
+    expect(movedLeft.map((b) => b.order)).toEqual([0, 1, 2, 3]);
+
+    const movedRight = reorderBoards(movedLeft, 'board-gaming', 99);
+    expect(movedRight.map((b) => b.id)).toEqual([
+      'board-overview',
+      'board-hardware',
+      'board-toolbox',
+      'board-gaming',
+    ]);
+    expect(movedRight.map((b) => b.order)).toEqual([0, 1, 2, 3]);
+  });
+
+  it('returns the original array reference when the order does not change or id is missing', () => {
+    const boards = createSeedVault().boards;
+    expect(reorderBoards(boards, 'board-hardware', 1)).toBe(boards);
+    expect(reorderBoards(boards, 'board-nonexistent', 0)).toBe(boards);
   });
 });

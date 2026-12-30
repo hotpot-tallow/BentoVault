@@ -1,9 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { Update } from '@tauri-apps/plugin-updater';
+import { openExternalLink } from '@/lib/externalLink';
 import { isTauriRuntime } from '@/services/mockVaultService';
 import type { BootstrapState } from '@/types/vault';
 
-export const APP_VERSION = '0.1.3';
+export const APP_VERSION = '0.1.4';
 export const RELEASE_REPO = 'hotpot-tallow/BentoVault';
 
 export function getLatestManifestUrl(repo = RELEASE_REPO): string {
@@ -157,9 +158,5 @@ export async function installDesktopUpdate(
 }
 
 export async function openUpdateDownloadUrl(url: string): Promise<void> {
-  if (isTauriRuntime()) {
-    await invoke('open_external_url_native', { url });
-  } else {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  }
+  await openExternalLink(url);
 }

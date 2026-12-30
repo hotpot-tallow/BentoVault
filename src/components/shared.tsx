@@ -270,17 +270,22 @@ export function Modal({
   onClose?: () => void;
   dismissible?: boolean;
 }) {
-  const { open } = useVault();
+  const { open, confirm } = useVault();
   const ref = useRef<HTMLDialogElement>(null);
-  function close() {
+  async function close() {
     if (!dismissible) return;
-    if (
-      !ref.current?.querySelector('[data-dirty="true"]') ||
-      window.confirm('还有修改没有保存，确定放弃修改并关闭？')
-    ) {
-      if (onClose) onClose();
-      else open(null);
+    if (ref.current?.querySelector('[data-dirty="true"]')) {
+      const ok = await confirm({
+        title: '放弃未保存的修改',
+        message: '还有修改没有保存，确定放弃修改并关闭？',
+        confirmLabel: '放弃并关闭',
+        cancelLabel: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
     }
+    if (onClose) onClose();
+    else open(null);
   }
   useEffect(() => {
     const el = ref.current!;
@@ -297,10 +302,10 @@ export function Modal({
       className={cn('modal', wide && 'wide')}
       onCancel={(e) => {
         e.preventDefault();
-        close();
+        void close();
       }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) close();
+        if (e.target === e.currentTarget) void close();
       }}
     >
       <div className="modal-inner">
@@ -309,7 +314,7 @@ export function Modal({
           <div className="spacer" />
           {extra}
           {dismissible && (
-            <IconButton title="关闭" onClick={close}>
+            <IconButton title="关闭" onClick={() => void close()}>
               <X size={20} />
             </IconButton>
           )}
@@ -445,12 +450,17 @@ export function Popover({
     if (el.matches(':popover-open')) return el.hidePopover();
     const rect = anchor.current!.getBoundingClientRect();
     el.showPopover();
-    const x = Math.max(8, Math.min(rect.right - el.offsetWidth, window.innerWidth - el.offsetWidth - 8));
+    const style = getComputedStyle(el);
+    const gap = (side: string) => 8 + (parseFloat(style.getPropertyValue('--safe-' + side)) || 0);
+    const x = Math.max(
+      gap('left'),
+      Math.min(rect.right - el.offsetWidth, window.innerWidth - el.offsetWidth - gap('right')),
+    );
     const below = rect.bottom + 6;
     const y =
-      below + el.offsetHeight <= window.innerHeight - 8
+      below + el.offsetHeight <= window.innerHeight - gap('bottom')
         ? below
-        : Math.max(8, rect.top - 6 - el.offsetHeight);
+        : Math.max(gap('top'), rect.top - 6 - el.offsetHeight);
     el.style.left = x + 'px';
     el.style.top = y + 'px';
     el.querySelector('button')?.focus({ preventScroll: true });

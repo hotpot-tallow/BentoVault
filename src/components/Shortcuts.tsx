@@ -1,19 +1,19 @@
+import { useVaultDeletion } from '@/lib/vaultDeletion';
 import { useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpRight, Check, Pencil, Plus, Trash2 } from 'lucide-react';
+import { isOpenableExternalUrl, openExternalLink } from '@/lib/externalLink';
 import { createId } from '@/lib/utils';
+import { isTauriRuntime } from '@/services/mockVaultService';
 import type { ShortcutsBentoCard, ShortcutItem } from '@/types/vault';
 import type { Page } from '@/lib/vaultContext';
 import { CopyButton, Empty, Filter, FullWorkspace, Icon, IconButton, TagField, useVault } from './shared';
 
 function validUrl(value: string) {
-  try {
-    return /^https?:\/\//i.test(value) && !!new URL(value).hostname;
-  } catch {
-    return false;
-  }
+  return /^https?:\/\//i.test(value.trim()) && isOpenableExternalUrl(value);
 }
 
 function Shortcut({ item }: { item: ShortcutItem }) {
+  const { notify } = useVault();
   const link = item.kind === 'url';
   const content = (
     <>
@@ -36,6 +36,14 @@ function Shortcut({ item }: { item: ShortcutItem }) {
       target="_blank"
       rel="noreferrer"
       className="shortcut bookmark"
+      onClick={(e) => {
+        if (!validUrl(item.value) || !isTauriRuntime()) return;
+        e.preventDefault();
+        void openExternalLink(item.value).catch((err) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          notify(detail || '无法打开链接');
+        });
+      }}
     >
       {content}
       <ArrowUpRight size={16} />
@@ -49,15 +57,28 @@ function Shortcut({ item }: { item: ShortcutItem }) {
 
 export function ShortcutGlance({ card }: { card: ShortcutsBentoCard }) {
   const { open } = useVault();
+  const remove = useVaultDeletion();
   const edit = (item: string) => open({ kind: 'detail', id: card.id, item, from: null });
   return (
     <div className="shortcut-grid">
       {card.data.items.map((i) => (
         <div key={i.id} className={'quick ' + i.kind}>
           <Shortcut item={i} />
-          <IconButton title="编辑快捷项" className="quick-edit" onClick={() => edit(i.id)}>
-            <Pencil size={13} />
-          </IconButton>
+          <div className="quick-actions">
+            <IconButton title="编辑快捷项" className="quick-edit" onClick={() => edit(i.id)}>
+              <Pencil size={14} />
+            </IconButton>
+            <IconButton
+              title="删除快捷项"
+              className="danger quick-delete"
+              onClick={(e) => {
+                e.stopPropagation();
+                void remove({ kind: 'shortcuts', cardId: card.id, itemId: i.id, label: i.label });
+              }}
+            >
+              <Trash2 size={14} />
+            </IconButton>
+          </div>
         </div>
       ))}
       {!card.data.items.length && (
@@ -82,7 +103,8 @@ export function ShortcutEditor({
   item?: string;
   from?: Page | null;
 }) {
-  const { save, notify, open } = useVault();
+  const { save, notify, open, confirm } = useVault();
+  const remove = useVaultDeletion();
   const { items } = card.data;
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState(item === 'new' ? blank() : items.find((i) => i.id === item));
@@ -98,8 +120,17 @@ export function ShortcutEditor({
     setDraft({ ...draft!, ...value });
     setDirty(true);
   };
-  function edit(i?: ShortcutItem) {
-    if (dirty && !confirm('放弃未保存的快捷项修改？')) return;
+  async function edit(i?: ShortcutItem) {
+    if (dirty) {
+      const ok = await confirm({
+        title: '放弃未保存的修改',
+        message: '放弃未保存的快捷项修改？',
+        confirmLabel: '放弃修改',
+        cancelLabel: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
     setDraft(i);
     setDirty(false);
   }
@@ -124,8 +155,17 @@ export function ShortcutEditor({
     setDirty(false);
     notify('快捷项已保存');
   }
-  function handleBack() {
-    if (dirty && !confirm('放弃未保存的快捷项修改？')) return;
+  async function handleBack() {
+    if (dirty) {
+      const ok = await confirm({
+        title: '放弃未保存的修改',
+        message: '放弃未保存的快捷项修改？',
+        confirmLabel: '放弃并返回',
+        cancelLabel: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
     open(from ?? null);
   }
 
@@ -238,14 +278,14 @@ export function ShortcutEditor({
                     <Pencil />
                   </IconButton>
                   <IconButton
-                    title="删除"
-                    onClick={() => {
-                      if (confirm('删除「' + i.label + '」？')) {
-                        commit(items.filter((v) => v !== i));
-                        if (draft?.id === i.id) {
-                          setDraft(undefined);
-                          setDirty(false);
-                        }
+                    title="删除快捷项"
+                    className="danger"
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      const deleted = await remove({ kind: 'shortcuts', cardId: card.id, itemId: i.id, label: i.label });
+                      if (deleted && draft?.id === i.id) {
+                        setDraft(undefined);
+                        setDirty(false);
                       }
                     }}
                   >

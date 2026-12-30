@@ -1,9 +1,10 @@
+import { useVaultDeletion } from '@/lib/vaultDeletion';
 import { Fragment, useMemo } from 'react';
-import { BookOpen, ChevronRight, Paperclip } from 'lucide-react';
+import { BookOpen, ChevronRight, Paperclip, Trash2 } from 'lucide-react';
 import { collectAllVaultFiles, filterGuides } from '@/lib/fileUtils';
 import type { GuideBentoCard } from '@/types/vault';
 import type { Page } from '@/lib/vaultContext';
-import { Empty, now, useVault } from './shared';
+import { Empty, IconButton, now, useVault } from './shared';
 
 // Count actual Markdown tasks, ignoring examples inside fenced code.
 export function checklist(markdown: string) {
@@ -50,6 +51,7 @@ export function GuideList({
   from?: Page | null;
 }) {
   const { vault, open, save, mobile } = useVault();
+  const remove = useVaultDeletion();
   const detailPage = (item: string) => open({ kind: 'detail', id: card.id, item, from });
 
   const fileIndex = useMemo(() => {
@@ -105,76 +107,88 @@ export function GuideList({
 
         return (
           <Fragment key={g.id}>
-            <button
-              className={detail ? 'guide-card-expanded' : 'guide-entry'}
-              onClick={() => detailPage(g.id)}
-              title={g.filePath}
-            >
-              {cover ? (
-                <img src={'/' + cover + '.svg'} alt="" />
-              ) : (
-                <span className="placeholder-cover">
-                  <BookOpen size={32} />
+            <div className={detail ? 'guide-card-wrap' : 'guide-entry-wrap'}>
+              <button
+                className={detail ? 'guide-card-expanded' : 'guide-entry'}
+                onClick={() => detailPage(g.id)}
+                title={g.filePath}
+              >
+                {cover ? (
+                  <img src={'/' + cover + '.svg'} alt="" />
+                ) : (
+                  <span className="placeholder-cover">
+                    <BookOpen size={32} />
+                  </span>
+                )}
+                <span className="guide-copy">
+                  <b className="truncate">{g.title}</b>
+                  <small className={detail ? 'guide-summary-clamp' : 'truncate'}>
+                    {g.summary || g.filePath}
+                  </small>
+                  <span className="line wrap">
+                    {g.tags.slice(0, detail ? 5 : 3).map((t) => (
+                      <span className="tag" key={t}>
+                        {t}
+                      </span>
+                    ))}
+                    {linkedNames.length > 0 && (
+                      <span
+                        className="link-count-pill"
+                        title={'关联文件：' + linkedNames.join('、')}
+                      >
+                        <Paperclip size={11} />
+                        {detail
+                          ? linkedNames.slice(0, 2).join(' · ') +
+                            (linkedNames.length > 2 ? ` +${linkedNames.length - 2}` : '')
+                          : `${linkedNames.length} 个关联文件`}
+                      </span>
+                    )}
+                    {tasks.length > 0 && (
+                      <span
+                        className="progress"
+                        aria-label={'已完成 ' + done + ' 项，共 ' + tasks.length + ' 项'}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 16 16">
+                          <circle
+                            cx="8"
+                            cy="8"
+                            r="6"
+                            fill="none"
+                            stroke="currentColor"
+                            opacity=".17"
+                            strokeWidth="2.4"
+                          />
+                          <circle
+                            cx="8"
+                            cy="8"
+                            r="6"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.4"
+                            pathLength="100"
+                            strokeDasharray={(100 * done) / tasks.length + ' 100'}
+                            transform="rotate(-90 8 8)"
+                          />
+                        </svg>
+                        {done}/{tasks.length}
+                      </span>
+                    )}
+                    <code className="guide-path truncate">{g.filePath}</code>
+                  </span>
                 </span>
-              )}
-              <div className="guide-copy">
-                <b className="truncate">{g.title}</b>
-                <small className={detail ? 'guide-summary-clamp' : 'truncate'}>
-                  {g.summary || g.filePath}
-                </small>
-                <div className="line wrap">
-                  {g.tags.slice(0, detail ? 5 : 3).map((t) => (
-                    <span className="tag" key={t}>
-                      {t}
-                    </span>
-                  ))}
-                  {linkedNames.length > 0 && (
-                    <span
-                      className="link-count-pill"
-                      title={'关联文件：' + linkedNames.join('、')}
-                    >
-                      <Paperclip size={11} />
-                      {detail
-                        ? linkedNames.slice(0, 2).join(' · ') +
-                          (linkedNames.length > 2 ? ` +${linkedNames.length - 2}` : '')
-                        : `${linkedNames.length} 个关联文件`}
-                    </span>
-                  )}
-                  {tasks.length > 0 && (
-                    <span
-                      className="progress"
-                      aria-label={'已完成 ' + done + ' 项，共 ' + tasks.length + ' 项'}
-                    >
-                      <svg width="14" height="14" viewBox="0 0 16 16">
-                        <circle
-                          cx="8"
-                          cy="8"
-                          r="6"
-                          fill="none"
-                          stroke="currentColor"
-                          opacity=".17"
-                          strokeWidth="2.4"
-                        />
-                        <circle
-                          cx="8"
-                          cy="8"
-                          r="6"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2.4"
-                          pathLength="100"
-                          strokeDasharray={(100 * done) / tasks.length + ' 100'}
-                          transform="rotate(-90 8 8)"
-                        />
-                      </svg>
-                      {done}/{tasks.length}
-                    </span>
-                  )}
-                  <code className="guide-path truncate">{g.filePath}</code>
-                </div>
-              </div>
-              {!detail && <ChevronRight className="row-arrow" size={17} />}
-            </button>
+                {!detail && <ChevronRight className="row-arrow" size={17} />}
+              </button>
+              <IconButton
+                className="danger row-delete"
+                title="删除攻略"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void remove({ kind: 'guide', cardId: card.id, itemId: g.id, label: g.title });
+                }}
+              >
+                <Trash2 size={15} />
+              </IconButton>
+            </div>
             {expanded && !!tasks.length && (
               <div className="checklist">
                 {tasks.map((t) => (

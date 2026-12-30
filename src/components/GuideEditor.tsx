@@ -1,3 +1,4 @@
+import { useVaultDeletion } from '@/lib/vaultDeletion';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { EditorContent, useEditor, type Editor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
@@ -14,7 +15,10 @@ import {
   Bold,
   Check,
   Code,
+  Copy,
+  ExternalLink,
   FileCode2,
+  Globe,
   Heading1,
   Heading2,
   ImagePlus,
@@ -23,29 +27,37 @@ import {
   List,
   ListChecks,
   ListOrdered,
+  Mail,
   Paperclip,
+  Pencil,
   Plus,
   Quote,
   Redo,
   Table2,
   Trash2,
   Undo,
+  Unlink,
   X,
   type LucideIcon,
 } from 'lucide-react';
+import {
+  classifyGuideLink,
+  isOpenableExternalUrl,
+  openExternalLink,
+} from '@/lib/externalLink';
 import {
   collectAllVaultFiles,
   formatBytes,
   formatFileLinkHref,
   getCategoryLabel,
-  parseFileLinkHref,
   type VaultFileCatalogEntry,
 } from '@/lib/fileUtils';
-import { createId } from '@/lib/utils';
+import { copyTextToClipboard, createId } from '@/lib/utils';
 import { richHtml, toMarkdown } from '@/lib/markdown';
 import type { GuideBentoCard, GuideItem, LinkedFileRef } from '@/types/vault';
 import type { Page } from '@/lib/vaultContext';
 import { FileBadge } from './Files';
+import { CodeBlockContext, GuideCodeBlock, useCodeBlockGroup } from './GuideCodeBlock';
 import { Empty, Filter, FullWorkspace, IconButton, Modal, now, TagField, useVault } from './shared';
 
 function freshGuide(): GuideItem {
@@ -196,22 +208,59 @@ function FileLinkPicker({
 
 function RichEditor({
   value,
+  savedNote,
   update,
   onOpenLinkedFile,
   onRequestInsertFileLink,
   editorRef,
 }: {
   value: string;
+  savedNote: boolean;
   update: (s: string) => void;
   onOpenLinkedFile: (ref: LinkedFileRef) => void;
   onRequestInsertFileLink: () => void;
   editorRef: React.MutableRefObject<Editor | null>;
 }) {
   const { notify } = useVault();
+  const richRef = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const active = useRef<Editor | null>(null);
   const openLinkedRef = useRef(onOpenLinkedFile);
   openLinkedRef.current = onOpenLinkedFile;
+  const [linkPopover, setLinkPopover] = useState<{
+    href: string;
+    top: number;
+    left: number;
+    placement: 'above' | 'below';
+    editing: boolean;
+  } | null>(null);
+  const [linkDraft, setLinkDraft] = useState('');
+  const [toolbarLinkOpen, setToolbarLinkOpen] = useState(false);
+  const linkPopoverRef = useRef(linkPopover);
+  linkPopoverRef.current = linkPopover;
+
+  function showLinkPopover(anchor: HTMLAnchorElement, href: string, editing = false) {
+    const host = richRef.current;
+    if (!host) return;
+    const hostRect = host.getBoundingClientRect();
+    const anchorRect = anchor.getBoundingClientRect();
+    const relTop = anchorRect.top - hostRect.top;
+    const relBottom = anchorRect.bottom - hostRect.top;
+    const relLeft = anchorRect.left - hostRect.left;
+    const placement = relTop > 96 ? 'above' : 'below';
+    const top = placement === 'above' ? relTop - 8 : relBottom + 8;
+    const left = Math.max(8, Math.min(relLeft, Math.max(8, hostRect.width - 360)));
+    setLinkDraft(href);
+    setToolbarLinkOpen(false);
+    setLinkPopover({ href, top, left, placement, editing });
+  }
+
+  function triggerOpenUrl(url: string) {
+    void openExternalLink(url).catch((err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      notify(detail || '无法打开链接');
+    });
+  }
 
   function insertImage(file: File) {
     if (!file.type.startsWith('image/')) return;
@@ -229,7 +278,8 @@ function RichEditor({
   const [html] = useState(() => richHtml(value));
   const editor = useEditor({
     extensions: [
-      StarterKit,
+      StarterKit.configure({ codeBlock: false }),
+      GuideCodeBlock,
       Link.configure({ openOnClick: false }),
       Image.configure({ allowBase64: true }),
       Placeholder.configure({ placeholder: '输入正文，或使用 Markdown 快捷语法…' }),
@@ -256,24 +306,73 @@ function RichEditor({
       },
       handleDOMEvents: {
         click(_, event) {
-          const anchor = (event.target as HTMLElement | null)?.closest('a');
-          const href = anchor?.getAttribute('href');
-          const linked = parseFileLinkHref(href);
-          if (linked) {
+          const anchor = (event.target as HTMLElement | null)?.closest('a') as HTMLAnchorElement | null;
+          if (!anchor) {
+            setLinkPopover(null);
+            return false;
+          }
+          const href = anchor.getAttribute('href') ?? '';
+          const classified = classifyGuideLink(href);
+          if (classified.kind === 'vault-file') {
             event.preventDefault();
-            openLinkedRef.current(linked);
+            setLinkPopover(null);
+            openLinkedRef.current(classified.ref);
             return true;
           }
-          if (href && /^https?:\/\//i.test(href) && (event.ctrlKey || event.metaKey)) {
-            window.open(href, '_blank', 'noopener,noreferrer');
+          event.preventDefault();
+          if (
+            (classified.kind === 'web' || classified.kind === 'mailto') &&
+            (event.ctrlKey || event.metaKey)
+          ) {
+            setLinkPopover(null);
+            triggerOpenUrl(classified.href);
             return true;
           }
+          showLinkPopover(anchor, href, false);
           return false;
         },
       },
     },
     onUpdate: ({ editor: ed }) => update(toMarkdown(ed.getHTML())),
+    onSelectionUpdate: ({ editor: ed }) => {
+      if (!linkPopoverRef.current?.editing && !ed.isActive('link')) {
+        setLinkPopover(null);
+      }
+    },
   });
+
+  const codeBlocks = useCodeBlockGroup(editor, savedNote);
+
+  useEffect(() => {
+    if (!linkPopover && !toolbarLinkOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setLinkPopover(null);
+      setToolbarLinkOpen(false);
+    }
+    function onPointerDown(e: PointerEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (
+        target.closest('.rich-link-popover') ||
+        target.closest('.rich-link-inline') ||
+        target.closest('.tiptap a') ||
+        target.closest('[data-link-tool="true"]')
+      ) {
+        return;
+      }
+      setLinkPopover(null);
+      setToolbarLinkOpen(false);
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [linkPopover, toolbarLinkOpen]);
 
   active.current = editor;
   editorRef.current = editor;
@@ -281,18 +380,49 @@ function RichEditor({
   if (!editor) return null;
   const command = () => editor.chain().focus();
 
-  function link() {
-    const href = prompt('链接地址（留空移除链接）', editor!.getAttributes('link').href ?? 'https://');
-    if (href === null) return;
-    if (!href) command().extendMarkRange('link').unsetLink().run();
-    else if (/^(https?:\/\/|mailto:)/i.test(href)) {
-      const chain = command();
-      if (editor!.state.selection.empty && !editor!.isActive('link'))
-        chain
-          .insertContent({ type: 'text', text: href, marks: [{ type: 'link', attrs: { href } }] })
-          .run();
-      else chain.extendMarkRange('link').setLink({ href }).run();
-    } else notify('请输入 HTTP、HTTPS 或邮件地址');
+  function openToolbarLinkEditor() {
+    if (toolbarLinkOpen) {
+      setToolbarLinkOpen(false);
+      return;
+    }
+    const existingHref = String(editor!.getAttributes('link').href ?? '');
+    setLinkPopover(null);
+    setLinkDraft(existingHref || 'https://');
+    setToolbarLinkOpen(true);
+  }
+
+  function applyLinkDraft(raw: string) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      command().extendMarkRange('link').unsetLink().run();
+      setLinkPopover(null);
+      setToolbarLinkOpen(false);
+      return;
+    }
+    if (!isOpenableExternalUrl(trimmed)) {
+      notify('请输入有效的 http://、https:// 或 mailto: 链接');
+      return;
+    }
+    const chain = command();
+    if (editor!.state.selection.empty && !editor!.isActive('link')) {
+      chain
+        .insertContent({
+          type: 'text',
+          text: trimmed,
+          marks: [{ type: 'link', attrs: { href: trimmed } }],
+        })
+        .run();
+    } else {
+      chain.extendMarkRange('link').setLink({ href: trimmed }).run();
+    }
+    setLinkPopover(null);
+    setToolbarLinkOpen(false);
+  }
+
+  function removeActiveLink() {
+    command().extendMarkRange('link').unsetLink().run();
+    setLinkPopover(null);
+    setToolbarLinkOpen(false);
   }
 
   const tools: [string, LucideIcon, () => void, boolean?][] = [
@@ -318,17 +448,20 @@ function RichEditor({
     ['引用', Quote, () => command().toggleBlockquote().run(), editor.isActive('blockquote')],
     ['代码块', Code, () => command().toggleCodeBlock().run(), editor.isActive('codeBlock')],
     ['插入表格', Table2, () => command().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()],
-    ['插入网页链接', Link2, link, editor.isActive('link')],
+    ['插入网页链接', Link2, openToolbarLinkEditor, editor.isActive('link') || toolbarLinkOpen],
     ['插入图片', ImagePlus, () => picker.current?.click()],
   ];
 
+  const activeLinkInfo = linkPopover ? classifyGuideLink(linkPopover.href) : null;
+
   return (
-    <div className="rich">
+    <div className="rich" ref={richRef}>
       <div className="rich-tools scroll-row">
         {tools.map(([label, Glyph, run, pressed]) => (
           <IconButton
             key={label}
             title={label}
+            data-link-tool={label === '插入网页链接' ? 'true' : undefined}
             className={pressed ? 'chosen' : ''}
             onMouseDown={(e) => e.preventDefault()}
             onClick={run}
@@ -337,6 +470,7 @@ function RichEditor({
           </IconButton>
         ))}
         <i className="divider" />
+        {codeBlocks.toggle}
         <button
           type="button"
           className="toolbar-file-btn"
@@ -368,7 +502,144 @@ function RichEditor({
           </>
         )}
       </div>
-      <EditorContent editor={editor} className="rich-content-wrap" />
+      {toolbarLinkOpen && (
+        <form
+          className="rich-link-inline"
+          onSubmit={(e) => {
+            e.preventDefault();
+            applyLinkDraft(linkDraft);
+          }}
+        >
+          <Link2 size={15} className="rich-link-inline-icon" />
+          <input
+            autoFocus
+            type="url"
+            value={linkDraft}
+            placeholder="输入 https:// 或 mailto: 链接地址（留空则移除）"
+            onChange={(e) => setLinkDraft(e.target.value)}
+          />
+          <button type="submit" className="btn primary rich-link-btn">
+            <Check size={14} />
+            应用
+          </button>
+          {editor.isActive('link') && (
+            <button
+              type="button"
+              className="btn danger rich-link-btn"
+              onClick={removeActiveLink}
+            >
+              <Unlink size={14} />
+              移除
+            </button>
+          )}
+          <IconButton title="取消" onClick={() => setToolbarLinkOpen(false)}>
+            <X size={16} />
+          </IconButton>
+        </form>
+      )}
+      <CodeBlockContext.Provider value={codeBlocks.group}>
+        <EditorContent editor={editor} className="rich-content-wrap" />
+      </CodeBlockContext.Provider>
+      {linkPopover && activeLinkInfo && activeLinkInfo.kind !== 'vault-file' && (
+        <div
+          role="dialog"
+          aria-label="链接操作"
+          className={`rich-link-popover ${linkPopover.placement}`}
+          style={{ top: linkPopover.top, left: linkPopover.left }}
+        >
+          {linkPopover.editing ? (
+            <form
+              className="rich-link-edit-row"
+              onSubmit={(e) => {
+                e.preventDefault();
+                applyLinkDraft(linkDraft);
+              }}
+            >
+              <input
+                autoFocus
+                value={linkDraft}
+                placeholder="https://example.com"
+                onChange={(e) => setLinkDraft(e.target.value)}
+              />
+              <button type="submit" className="btn primary rich-link-btn">
+                <Check size={14} />
+                保存
+              </button>
+              <IconButton
+                title="取消"
+                onClick={() => setLinkPopover((prev) => (prev ? { ...prev, editing: false } : null))}
+              >
+                <X size={15} />
+              </IconButton>
+            </form>
+          ) : (
+            <div className="rich-link-view-row">
+              <span className="rich-link-target" title={activeLinkInfo.href}>
+                {activeLinkInfo.kind === 'web' ? (
+                  <Globe size={14} />
+                ) : activeLinkInfo.kind === 'mailto' ? (
+                  <Mail size={14} />
+                ) : (
+                  <Link2 size={14} />
+                )}
+                <span className="truncate">{activeLinkInfo.display}</span>
+                {activeLinkInfo.kind === 'other' && (
+                  <span className="rich-link-badge">
+                    {activeLinkInfo.scheme ? `非网页（${activeLinkInfo.scheme}）` : '非网页链接'}
+                  </span>
+                )}
+              </span>
+              <div className="rich-link-actions">
+                {(activeLinkInfo.kind === 'web' || activeLinkInfo.kind === 'mailto') && (
+                  <button
+                    type="button"
+                    className="btn primary rich-link-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setLinkPopover(null);
+                      triggerOpenUrl(activeLinkInfo.href);
+                    }}
+                  >
+                    <ExternalLink size={14} />
+                    打开链接
+                  </button>
+                )}
+                {activeLinkInfo.href && (
+                  <IconButton
+                    title="复制链接地址"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      void copyTextToClipboard(activeLinkInfo.href).then((ok) => {
+                        notify(ok ? '已复制链接地址' : '无法访问剪贴板，请手动复制');
+                      });
+                    }}
+                  >
+                    <Copy size={14} />
+                  </IconButton>
+                )}
+                <IconButton
+                  title="编辑链接"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setLinkDraft(activeLinkInfo.href);
+                    setLinkPopover((prev) => (prev ? { ...prev, editing: true } : null));
+                  }}
+                >
+                  <Pencil size={14} />
+                </IconButton>
+                <IconButton
+                  title="移除链接"
+                  className="danger"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={removeActiveLink}
+                >
+                  <Unlink size={14} />
+                </IconButton>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -382,7 +653,8 @@ export default function GuideEditor({
   item?: string;
   from?: Page | null;
 }) {
-  const { vault, save, notify, open, openFile } = useVault();
+  const { vault, save, notify, open, openFile, confirm } = useVault();
+  const remove = useVaultDeletion();
   const { guides, activeGuideId } = card.data;
   const [guide, setGuide] = useState<GuideItem>(() =>
     item === 'new'
@@ -453,16 +725,24 @@ export default function GuideEditor({
     return next;
   }
 
-  function handleBack() {
-    if (dirty && !confirm('当前笔记有未保存的修改，确定放弃并返回？')) return;
+  async function handleBack() {
+    if (dirty) {
+      const ok = await confirm({
+        title: '放弃未保存的修改',
+        message: '当前笔记有未保存的修改，确定放弃并返回？',
+        confirmLabel: '放弃并返回',
+        cancelLabel: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
     open(from ?? null);
   }
 
-  function remove() {
-    if (!confirm('确认删除「' + guide.title + '」？')) return;
-    const list = guides.filter((g) => g.id !== guide.id);
-    save({ ...card, data: { guides: list, activeGuideId: list[0]?.id } });
-    open(from ?? null);
+  async function removeGuide() {
+    if (diskGuide && await remove({ kind: 'guide', cardId: card.id, itemId: diskGuide.id, label: diskGuide.title })) {
+      open(from ?? null);
+    }
   }
 
   function toggleLinkedFile(ref: LinkedFileRef) {
@@ -511,7 +791,7 @@ export default function GuideEditor({
     notify(`已插入「${entry.file.name}」的文件链接`);
   }
 
-  function jumpToLinkedFile(ref: LinkedFileRef) {
+  async function jumpToLinkedFile(ref: LinkedFileRef) {
     const target = fileCatalogMap.get(`${ref.cardId}:${ref.fileId}`);
     if (!target) {
       notify('该关联文件已被移动或删除');
@@ -522,8 +802,15 @@ export default function GuideEditor({
       if (guide.title.trim()) {
         const saved = persistGuide(false);
         if (saved) returnGuideId = saved.id;
-      } else if (!confirm('当前新建笔记尚未填写标题，直接跳转将不会保存它，确定继续？')) {
-        return;
+      } else {
+        const ok = await confirm({
+          title: '未保存的新建笔记',
+          message: '当前新建笔记尚未填写标题，直接跳转将不会保存它，确定继续？',
+          confirmLabel: '继续跳转',
+          cancelLabel: '留在此页',
+          tone: 'warning',
+        });
+        if (!ok) return;
       }
     }
     openFile(ref.cardId, ref.fileId, {
@@ -566,9 +853,10 @@ export default function GuideEditor({
         footer={
           <>
             {existing && (
-              <IconButton title="删除攻略" className="danger" onClick={remove}>
-                <Trash2 />
-              </IconButton>
+              <button className="btn danger" onClick={removeGuide}>
+                <Trash2 size={15} />
+                删除攻略
+              </button>
             )}
             <code className="path truncate" title={guide.filePath}>
               {guide.filePath}
@@ -683,6 +971,7 @@ export default function GuideEditor({
             <RichEditor
               key={`${guide.id}:${syncVersion}`}
               value={guide.markdown}
+              savedNote={existing && !dirty}
               update={(markdown) => patch({ markdown })}
               onOpenLinkedFile={jumpToLinkedFile}
               onRequestInsertFileLink={() => setPickerMode('insert')}

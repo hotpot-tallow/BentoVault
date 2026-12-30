@@ -24,6 +24,7 @@ export class TauriVaultService implements VaultService {
   public readonly mode = 'tauri-native' as const;
   private ioQueue: Promise<void> = Promise.resolve();
   private cachedPlatform: string | null = null;
+  private readonly pendingImports = new Set<string>();
 
   private isAndroid(): boolean {
     if (this.cachedPlatform) return this.cachedPlatform === 'android';
@@ -81,8 +82,18 @@ export class TauriVaultService implements VaultService {
     return this.enqueue(() => invoke<VaultSnapshot>('load_vault_snapshot'));
   }
 
+  private persist<T>(command: 'save_vault_snapshot' | 'trigger_webdav_sync', snapshot: VaultSnapshot) {
+    // Capture at submission time. An older queued snapshot hasn't seen a later import.
+    const importedIds = [...this.pendingImports];
+    return this.enqueue(async () => {
+      const result = await invoke<T>(command, { snapshot, importedIds });
+      for (const id of importedIds) this.pendingImports.delete(id);
+      return result;
+    });
+  }
+
   public async saveSnapshot(snapshot: VaultSnapshot): Promise<void> {
-    return this.enqueue(() => invoke<void>('save_vault_snapshot', { snapshot }));
+    return this.persist<void>('save_vault_snapshot', snapshot);
   }
 
   public async acknowledgeSnapshot(snapshot: VaultSnapshot): Promise<void> {
@@ -113,7 +124,7 @@ export class TauriVaultService implements VaultService {
   }
 
   public async syncAndReload(snapshot: VaultSnapshot): Promise<SyncRunResult> {
-    return this.enqueue(() => invoke<SyncRunResult>('trigger_webdav_sync', { snapshot }));
+    return this.persist<SyncRunResult>('trigger_webdav_sync', snapshot);
   }
 
   public async downloadRemoteFile(file: VaultFileItem): Promise<VaultFileItem> {
@@ -135,13 +146,15 @@ export class TauriVaultService implements VaultService {
     if (!selected) return null;
     const sourcePaths = Array.isArray(selected) ? selected : [selected];
     if (!sourcePaths.length) return null;
-    return this.enqueue(() =>
+    const batch = await this.enqueue(() =>
       invoke<VaultFileItem[]>('import_vault_files_native', {
         folderPath,
         sourcePaths,
         existingNames,
       }),
     );
+    for (const file of batch) this.pendingImports.add(file.id);
+    return batch;
   }
 
   public async copyVaultFiles(copies: Array<[string, string]>): Promise<void> {

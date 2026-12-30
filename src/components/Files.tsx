@@ -1,5 +1,6 @@
+import { useVaultDeletion } from '@/lib/vaultDeletion';
 import { useRef, useState } from 'react';
-import { Check, CheckCircle2, CloudDownload, FileUp, Pin, Star, UploadCloud } from 'lucide-react';
+import { Check, CheckCircle2, CloudDownload, FileUp, Pin, Star, Trash2, UploadCloud } from 'lucide-react';
 import {
   classifyFileByExtension,
   filterVaultFiles,
@@ -208,6 +209,7 @@ export function FileList({
   from?: Page | null;
 }) {
   const { openFile, save, notify } = useVault();
+  const remove = useVaultDeletion();
   const sorted = sortVaultFiles(card.data.files, card.data.sortMode ?? 'frequent');
   const filtered = filterVaultFiles(sorted, query).filter((f) => !tag || f.tags.includes(tag));
 
@@ -299,6 +301,16 @@ export function FileList({
                 <Pin size={15} />
               </IconButton>
             )}
+            <IconButton
+              className="danger row-delete"
+              title="删除文件"
+              onClick={(e) => {
+                e.stopPropagation();
+                void remove({ kind: 'fileVault', cardId: card.id, itemId: f.id, label: f.name });
+              }}
+            >
+              <Trash2 size={15} />
+            </IconButton>
           </div>
         );
       })}

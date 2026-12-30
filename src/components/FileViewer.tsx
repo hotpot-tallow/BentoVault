@@ -1,3 +1,4 @@
+import { useVaultDeletion } from '@/lib/vaultDeletion';
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
@@ -242,7 +243,8 @@ function Viewer({
   file: VaultFileItem;
   from?: Page | null;
 }) {
-  const { vault, save, open, notify, recordFileAccess } = useVault();
+  const { vault, save, open, notify, recordFileAccess, confirm } = useVault();
+  const remove = useVaultDeletion();
   const [baseline, setBaseline] = useState(file);
   const [draft, setDraft] = useState(file);
   const [table, setTable] = useState(file.category === 'csv');
@@ -366,14 +368,24 @@ function Viewer({
     }
   }
 
-  function back() {
-    if (!dirty || confirm('确定放弃未保存的修改？')) open(from ?? null);
+  async function back() {
+    if (dirty) {
+      const ok = await confirm({
+        title: '放弃未保存的修改',
+        message: '确定放弃未保存的修改？',
+        confirmLabel: '放弃修改',
+        cancelLabel: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
+    open(from ?? null);
   }
 
-  function remove() {
-    if (!confirm('确认从归档中删除「' + file.name + '」？')) return;
-    save({ ...card, data: { ...card.data, files: card.data.files.filter((f) => f.id !== file.id) } });
-    open(from ?? { kind: 'expand', id: card.id });
+  async function removeFile() {
+    if (await remove({ kind: 'fileVault', cardId: card.id, itemId: file.id, label: file.name })) {
+      open(from ?? { kind: 'expand', id: card.id });
+    }
   }
 
   async function system() {
@@ -409,9 +421,10 @@ function Viewer({
       onBack={back}
       footer={
         <>
-          <IconButton className="danger" title="删除文件" disabled={busy} onClick={remove}>
-            <Trash2 />
-          </IconButton>
+          <button className="btn danger" disabled={busy} onClick={removeFile}>
+            <Trash2 size={15} />
+            删除文件
+          </button>
           <button className="btn" disabled={remote || !hasData} onClick={() => download(draft)}>
             <Download />
             下载
@@ -473,8 +486,17 @@ function Viewer({
                   type="button"
                   className="linked-file-chip linked-backref-btn"
                   title={`跳转到「${ref.boardName} · ${ref.cardTitle}」`}
-                  onClick={() => {
-                    if (dirty && !confirm('当前文件有未保存的修改，确定放弃并跳转到笔记？')) return;
+                  onClick={async () => {
+                    if (dirty) {
+                      const ok = await confirm({
+                        title: '放弃未保存的修改',
+                        message: '当前文件有未保存的修改，确定放弃并跳转到笔记？',
+                        confirmLabel: '放弃并跳转',
+                        cancelLabel: '继续编辑',
+                        tone: 'warning',
+                      });
+                      if (!ok) return;
+                    }
                     open({
                       kind: 'detail',
                       id: ref.cardId,

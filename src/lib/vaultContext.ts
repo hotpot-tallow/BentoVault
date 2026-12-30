@@ -15,6 +15,14 @@ export interface ExternalSnapshotGuard {
   root: string;
 }
 
+export interface ConfirmOptions {
+  title?: string;
+  message: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: 'danger' | 'warning';
+}
+
 interface Workspace {
   vault: VaultSnapshot;
   change: (edit: (current: VaultSnapshot) => VaultSnapshot) => boolean;
@@ -26,6 +34,7 @@ interface Workspace {
   platform: string;
   save: (card: BentoCard) => void;
   open: (page: Page | null) => void;
+  confirm: (options: ConfirmOptions) => Promise<boolean>;
   recordFileAccess: (cardId: string, fileId: string) => void;
   openFile: (cardId: string, fileId: string, from?: Page | null) => void;
   availableUpdate: AvailableUpdate | null;

@@ -1,3 +1,4 @@
+import { removeFileLinks, useVaultDeletion } from '@/lib/vaultDeletion';
 import { useState } from 'react';
 import { ArrowDown, ArrowUp, Check, Plus, Trash2 } from 'lucide-react';
 import { createId } from '@/lib/utils';
@@ -21,7 +22,7 @@ import {
 } from './shared';
 
 export function BoardEditor({ id }: { id?: string }) {
-  const { vault, open, change } = useVault();
+  const { vault, open, change, confirm } = useVault();
   const current = vault.boards.find((b) => b.id === id);
   const [templateId, selectTemplate] = useState<BoardTemplateId>();
   const [withExamples, setExamples] = useState(false);
@@ -62,23 +63,31 @@ export function BoardEditor({ id }: { id?: string }) {
     }
     open(null);
   }
-  function remove() {
+  async function remove() {
     if (!current || boards.length <= 1) return;
     const count = vault.cards.filter((c) => c.boardId === id).length;
-    if (
-      !confirm(
-        '删除「' + current.name + '」和其中的 ' + count + ' 个模块？所有内容将一并删除，无法恢复。',
-      )
-    )
-      return;
-    const list = boards.filter((b) => b.id !== id).map((b, order) => ({ ...b, order }));
-    change((s) => ({
-      ...s,
-      boards: list,
-      cards: s.cards.filter((c) => c.boardId !== id),
-      activeBoardId: list[0].id,
-    }));
-    open(null);
+    const ok = await confirm({
+      title: '删除看板',
+      message: '删除「' + current.name + '」和其中的 ' + count + ' 个模块？所有内容将一并删除，无法恢复。',
+      confirmLabel: '确认删除',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    const deleted = change((s) => {
+      if (s.boards.length <= 1 || !s.boards.some((b) => b.id === id)) return s;
+      const list = s.boards
+        .filter((b) => b.id !== id)
+        .sort((a, b) => a.order - b.order)
+        .map((b, order) => ({ ...b, order }));
+      const removed = new Set(s.cards.filter((c) => c.boardId === id).map((c) => c.id));
+      return {
+        ...s,
+        boards: list,
+        cards: removeFileLinks(s.cards.filter((c) => c.boardId !== id), (ref) => removed.has(ref.cardId)),
+        activeBoardId: s.activeBoardId === id ? list[0].id : s.activeBoardId,
+      };
+    });
+    if (deleted) open(null);
   }
   return (
     <Modal
@@ -87,7 +96,7 @@ export function BoardEditor({ id }: { id?: string }) {
       footer={
         <>
           {current && (
-            <button className="btn danger" onClick={remove} disabled={boards.length <= 1}>
+            <button className="btn danger" onClick={() => void remove()} disabled={boards.length <= 1}>
               <Trash2 size={15} />
               删除看板
             </button>
@@ -224,6 +233,7 @@ export function MobileSize({
 
 export function CardEditor({ card }: { card?: BentoCard }) {
   const { open, change, save, mobile } = useVault();
+  const remove = useVaultDeletion();
   const [type, setType] = useState<ModuleType>(card?.type ?? 'guide');
   const [title, setTitle] = useState(card?.title ?? '');
   const [subtitle, setSubtitle] = useState(card?.subtitle ?? '');
@@ -270,6 +280,17 @@ export function CardEditor({ card }: { card?: BentoCard }) {
       title={card ? '编辑模块' : '添加模块'}
       footer={
         <>
+          {card && (
+            <button
+              className="btn danger"
+              onClick={async () => {
+                if (await remove({ kind: 'card', cardId: card.id, label: card.title })) open(null);
+              }}
+            >
+              <Trash2 size={15} />
+              删除模块
+            </button>
+          )}
           <div className="spacer" />
           <button className="btn" onClick={() => open(null)}>
             取消

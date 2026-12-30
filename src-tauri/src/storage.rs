@@ -31,6 +31,9 @@ struct VaultKnownState {
     files: HashSet<String>,
     guide_ids: HashSet<String>,
     file_ids: HashSet<String>,
+    // Native import copies bytes before the UI can submit a board revision.
+    // Older saves already queued by the UI must not remove those copies.
+    pending_imports: HashMap<String, String>,
     shortcut_ids: HashSet<String>,
     guide_meta: HashMap<String, GuideItem>,
     file_meta: HashMap<String, VaultFileItem>,
@@ -295,6 +298,10 @@ pub fn load_manifest(root: &Path) -> SyncManifest {
 
 pub fn save_manifest(root: &Path, manifest: &SyncManifest) -> Result<(), String> {
     let _guard = lock_disk_io();
+    save_manifest_unlocked(root, manifest)
+}
+
+fn save_manifest_unlocked(root: &Path, manifest: &SyncManifest) -> Result<(), String> {
     let path = manifest_path(root);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建 .bentovault 目录: {}", e))?;
@@ -676,13 +683,28 @@ fn merge_table_disk_files(
     out
 }
 
-fn record_known_state(root: &Path, state: VaultKnownState) {
+fn record_known_state(root: &Path, mut state: VaultKnownState) {
     let key = normalized_path_key(root);
     let mut map = LAST_KNOWN_REFS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = map.get_mut(&key) {
+        state.pending_imports = std::mem::take(&mut old.pending_imports);
+        state.pending_imports.retain(|id, _| !state.file_ids.contains(id));
+    }
     map.insert(key, state);
+}
+
+fn update_known_state(root: &Path, update: impl FnOnce(&mut VaultKnownState)) {
+    let key = normalized_path_key(root);
+    let mut map = LAST_KNOWN_REFS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = map.get_mut(&key) {
+        update(state);
+    }
 }
 
 fn get_known_state(root: &Path) -> Option<VaultKnownState> {
@@ -757,6 +779,11 @@ fn read_existing_boards_on_disk(
     Ok((refs, board_files))
 }
 
+pub(crate) fn registered_file_paths(root: &Path) -> Result<HashSet<String>, String> {
+    let _guard = lock_disk_io();
+    Ok(read_existing_boards_on_disk(root)?.0.files)
+}
+
 /// Creating a vault must never implicitly reset a damaged or partially restored vault.
 pub fn initialize_vault_on_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> {
     let _guard = lock_disk_io();
@@ -793,6 +820,37 @@ pub fn save_vault_to_disk(root: &Path, snapshot: &VaultSnapshot) -> Result<(), S
 }
 
 fn save_under_lock(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> {
+    let mut written = HashSet::new();
+    let result = save_with_progress(root, snapshot, &mut written);
+    // A later body write may fail before board publication. Remember only
+    // paths actually written so the next edit can still remove them. For
+    // tables use the UI's rows, never the unseen rows merged from disk.
+    if result.is_err() && !written.is_empty() {
+        let mut submitted = build_known_state_from_snapshot(snapshot);
+        update_known_state(root, |known| {
+            for path in written {
+                if let Some(hash) = submitted.file_hashes.remove(&path) {
+                    known.file_hashes.insert(path.clone(), hash);
+                }
+                if let Some(table) = submitted.table_baselines.remove(&path) {
+                    known.table_baselines.insert(path.clone(), table);
+                    known.tables.insert(path);
+                } else if submitted.guides.contains(&path) {
+                    known.guides.insert(path);
+                } else if submitted.files.contains(&path) {
+                    known.files.insert(path);
+                }
+            }
+        });
+    }
+    result
+}
+
+fn save_with_progress(
+    root: &Path,
+    snapshot: &VaultSnapshot,
+    written: &mut HashSet<String>,
+) -> Result<(), String> {
     ensure_vault_dirs(root)?;
 
     for b in &snapshot.boards {
@@ -952,6 +1010,7 @@ fn save_under_lock(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> 
                     };
                     if should_write {
                         atomic_write(&disk_path, guide.markdown.as_bytes())?;
+                        written.insert(rel.clone());
                     }
 
                     // Keep board JSON clean and lightweight; canonical markdown lives in guides/*.md
@@ -1022,6 +1081,7 @@ fn save_under_lock(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> 
                 };
                 if let Some(json) = payload_to_write {
                     atomic_write(&disk_path, json.as_bytes())?;
+                    written.insert(rel.clone());
                 }
 
 
@@ -1116,6 +1176,7 @@ fn save_under_lock(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> 
                             };
                             if should_write {
                                 atomic_write(&disk_path, text.as_bytes())?;
+                                written.insert(rel.clone());
                                 file.size_bytes = text.len() as u64;
                             } else if let Ok(meta) = fs::metadata(&disk_path) {
                                 file.size_bytes = meta.len();
@@ -1127,12 +1188,14 @@ fn save_under_lock(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> 
                                     .decode(b64)
                                     .map_err(|e| format!("解码附件数据失败 ({}): {}", rel, e))?;
                                 write_new_file(&disk_path, &bytes)?;
+                                written.insert(rel.clone());
                                 file.size_bytes = bytes.len() as u64;
                             }
                         } else if let Some(url) = &file.preview_data_url {
                             if !disk_path.exists() {
                                 if let Some(bytes) = decode_data_url_bytes(url) {
                                     write_new_file(&disk_path, &bytes)?;
+                                    written.insert(rel.clone());
                                     file.size_bytes = bytes.len() as u64;
                                 }
                             }
@@ -1304,13 +1367,55 @@ fn save_under_lock(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> 
         }
     }
 
-    // Write boards/<boardId>.json and remove explicitly deleted boards (never removing *.conflict-* files)
+    // The bodies have been written. If publishing board metadata or unlinking
+    // files subsequently fails, a retry may already contain newer user edits.
+    // Keep the submitted IDs AND the old deletion candidates in that case.
+    // Never promote disk-only additions (including generated conflict copies).
+    written.clear();
+    let published = publish_boards(root, cards_by_board, previous_meta.as_deref(), &meta_json);
+    let metadata_failed = published.is_err();
+    let result = published.and_then(|()| {
+        for id in delete_candidate_refs.board_ids.difference(&active_board_ids) {
+            validate_safe_id(id, "看板")?;
+            remove_known_file(root, &format!("boards/{}.json", id))?;
+        }
+        delete_explicitly_removed(root, &delete_candidate_refs.guides, &active_guide_paths)?;
+        delete_explicitly_removed(root, &delete_candidate_refs.tables, &active_table_paths)?;
+        delete_explicitly_removed(root, &delete_candidate_refs.files, &active_file_paths)?;
+        track_remote_deletions(root, &delete_candidate_refs.files, &active_file_paths)
+    });
+    let mut known = frontend_known;
+    if result.is_err() {
+        if let Some(old) = baseline {
+            if metadata_failed {
+                // Do not mistake unsaved metadata edits for unchanged fields on retry.
+                known.guide_meta.extend(old.guide_meta);
+                known.file_meta.extend(old.file_meta);
+            }
+            known.board_ids.extend(old.board_ids);
+            known.card_ids.extend(old.card_ids);
+            known.guide_ids.extend(old.guide_ids);
+            known.file_ids.extend(old.file_ids);
+            known.shortcut_ids.extend(old.shortcut_ids);
+            known.guides.extend(old.guides);
+            known.tables.extend(old.tables);
+            known.files.extend(old.files);
+        }
+    }
+    record_known_state(root, known);
+    result
+}
+
+fn publish_boards(
+    root: &Path,
+    cards_by_board: HashMap<String, Vec<BentoCard>>,
+    previous_meta: Option<&str>,
+    meta_json: &str,
+) -> Result<(), String> {
     let boards_dir = root.join("boards");
-    let mut active_board_files: HashSet<String> = HashSet::new();
     for (board_id, cards) in cards_by_board {
         let safe_id = validate_safe_id(&board_id, "看板")?;
         let filename = format!("{}.json", safe_id);
-        active_board_files.insert(filename.clone());
         let payload = BoardDiskFile { board_id, cards };
         let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
         let path = boards_dir.join(&filename);
@@ -1325,50 +1430,62 @@ fn save_under_lock(root: &Path, snapshot: &VaultSnapshot) -> Result<(), String> 
             atomic_write(&path, json.as_bytes())?;
         }
     }
-    if previous_meta.as_deref() != Some(meta_json.as_str()) {
-        atomic_write(&meta_path, meta_json.as_bytes())?;
+    if previous_meta != Some(meta_json) {
+        atomic_write(&root.join("vault.json"), meta_json.as_bytes())?;
     }
-    if let Ok(entries) = fs::read_dir(&boards_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".json")
-                && !is_internal_bvtmp_name(&name)
-                && !is_conflict_copy_path(&name)
-                && name.strip_suffix(".json").is_some_and(|id| delete_candidate_refs.board_ids.contains(id))
-                && !active_board_files.contains(&name)
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-
-    // Explicit baseline-diff deletion: ONLY remove files that were known to this session and
-    // removed by the user. Never remove externally added files, unreferenced files, or conflict copies.
-    delete_explicitly_removed(root, &delete_candidate_refs.guides, &active_guide_paths);
-    delete_explicitly_removed(root, &delete_candidate_refs.tables, &active_table_paths);
-    delete_explicitly_removed(root, &delete_candidate_refs.files, &active_file_paths);
-
-    // Record ONLY the frontend-acknowledged baseline (excluding externally merged Agent items).
-    record_known_state(root, frontend_known);
-
     Ok(())
+}
+
+fn remove_known_file(root: &Path, rel: &str) -> Result<(), String> {
+    if is_conflict_copy_path(rel) {
+        return Ok(());
+    }
+    let path = safe_join(root, rel)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("删除仓库文件失败 ({}): {}", rel, e)),
+    }
 }
 
 fn delete_explicitly_removed(
     root: &Path,
     previous_refs: &HashSet<String>,
     active_refs: &HashSet<String>,
-) {
-    for rel in previous_refs {
-        if active_refs.contains(rel) || is_conflict_copy_path(rel) {
+) -> Result<(), String> {
+    for rel in previous_refs.difference(active_refs) {
+        remove_known_file(root, rel)?;
+    }
+    Ok(())
+}
+
+// A lazy WebDAV file has no local bytes to unlink. Only an acknowledged
+// reference disappearing from the UI can authorize its conditional DELETE.
+fn track_remote_deletions(
+    root: &Path,
+    previous: &HashSet<String>,
+    active: &HashSet<String>,
+) -> Result<(), String> {
+    if previous == active || !manifest_path(root).is_file() {
+        return Ok(());
+    }
+    let mut manifest = load_manifest_unlocked(root);
+    let before = manifest.pending_remote_deletes.clone();
+    manifest.pending_remote_deletes.retain(|rel, _| !active.contains(rel));
+    for rel in previous.difference(active) {
+        if !rel.starts_with("files/") || is_conflict_copy_path(rel) {
             continue;
         }
-        if let Ok(disk_path) = safe_join(root, rel) {
-            if disk_path.is_file() {
-                let _ = fs::remove_file(disk_path);
+        if let Some(entry) = manifest.files.get(rel).filter(|e| e.remote_only) {
+            if let Some(tag) = &entry.remote_etag {
+                manifest.pending_remote_deletes.insert(rel.clone(), tag.clone());
             }
         }
     }
+    if before != manifest.pending_remote_deletes {
+        save_manifest_unlocked(root, &manifest)?;
+    }
+    Ok(())
 }
 
 pub fn classify_file_by_ext(ext: &str) -> (&'static str, &'static str) {
@@ -1507,7 +1624,28 @@ pub fn import_local_files_to_vault(
         imported.push(item);
     }
 
+    update_known_state(root, |state| {
+        for file in &imported {
+            state.pending_imports.insert(file.id.clone(), file.relative_path.clone());
+        }
+    });
     Ok(imported)
+}
+
+/// Called only for import IDs delivered to the UI before this save was queued.
+/// A coalesced save may already omit an imported file that the user then deleted.
+pub(crate) fn acknowledge_imports(root: &Path, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let _guard = lock_disk_io();
+    update_known_state(root, |state| {
+        for id in ids {
+            if let Some(rel) = state.pending_imports.remove(id) {
+                state.files.insert(rel);
+            }
+        }
+    });
 }
 
 pub fn copy_vault_files_on_disk(root: &Path, copies: &[(String, String)]) -> Result<(), String> {
@@ -2141,7 +2279,7 @@ pub fn list_syncable_local_files(root: &Path) -> Result<HashMap<String, (PathBuf
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::{
         Board, DesktopGridRect, FileVaultCardData, GuideCardData, GuideItem, MobileGridItem,
@@ -2231,7 +2369,7 @@ mod tests {
         }
     }
 
-    fn sample_snapshot(root: &Path) -> VaultSnapshot {
+    pub(crate) fn sample_snapshot(root: &Path) -> VaultSnapshot {
         VaultSnapshot {
             version: 1,
             vault_name: "TestVault".into(),
@@ -2324,6 +2462,191 @@ mod tests {
             webdav: WebDavConfig::default(),
             sync_status: SyncStatus::default(),
         }
+    }
+
+    #[test]
+    fn native_import_deleted_before_first_successful_save_removes_only_the_copy() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let snap = sample_snapshot(root);
+        save_vault_to_disk(root, &snap).unwrap();
+        let source = root.join("backup.csv");
+        fs::write(&source, "original").unwrap();
+        let files = import_local_files_to_vault(
+            root, "files/params", &[source.to_string_lossy().into_owned()], &HashSet::new()
+        ).unwrap();
+        let copied = root.join(&files[0].relative_path);
+        // A save dispatched BEFORE import returned cannot assume a deletion.
+        save_vault_to_disk(root, &snap).unwrap();
+        assert!(copied.exists());
+        acknowledge_imports(root, &[files[0].id.clone()]);
+        let writer = acquire_vault_writer(root).unwrap();
+        let mut with_import = snap.clone();
+        if let BentoCard::FileVault { data, .. } = &mut with_import.cards[1] {
+            data.files.extend(files);
+        }
+        assert!(save_vault_to_disk(root, &with_import).is_err());
+        drop(writer);
+        save_vault_to_disk(root, &snap).unwrap();
+        assert!(!copied.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn new_items_and_modules_stay_deleted_across_saves_and_reopen() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut snap = sample_snapshot(root);
+        let cfg = DeviceConfig::default();
+        let mut empty = snap.clone();
+        empty.cards.clear();
+        initialize_vault_on_disk(root, &empty).unwrap();
+
+        let mut board = snap.boards[0].clone();
+        board.id = "b2".into();
+        snap.boards.push(board);
+        let mut template = serde_json::to_value(&snap.cards[0]).unwrap();
+        template["boardId"] = "b2".into();
+        template["type"] = "cheatsheet".into();
+        template["id"] = "sheet".into();
+        template["data"] = serde_json::json!({
+            "tablePath":"tables/test.json", "viewMode":"table",
+            "columns":[{"id":"a","label":"A"}], "rows":[{"id":"r1","cells":{"a":"old"}}]
+        });
+        snap.cards.push(serde_json::from_value(template.clone()).unwrap());
+        template["type"] = "shortcuts".into();
+        template["id"] = "shortcuts".into();
+        template["data"] = serde_json::json!({
+            "items":[{"id":"s1","kind":"snippet","label":"old","value":"x"}]
+        });
+        snap.cards.push(serde_json::from_value(template).unwrap());
+        save_vault_to_disk(root, &snap).unwrap();
+
+        let source = dir.path().join("backup.csv");
+        fs::write(&source, "a,b").unwrap();
+        let batch = import_local_files_to_vault(
+            root, "files/params", &[source.to_string_lossy().into_owned()], &HashSet::new()
+        ).unwrap();
+        if let BentoCard::FileVault { data, .. } = &mut snap.cards[1] {
+            data.files.extend(batch);
+        }
+        save_vault_to_disk(root, &snap).unwrap();
+        for card in &mut snap.cards {
+            match card {
+                BentoCard::Guide { data, .. } => {
+                    data.guides.clear();
+                    data.active_guide_id = None;
+                }
+                BentoCard::FileVault { data, .. } => data.files.clear(),
+                BentoCard::Cheatsheet { data, .. } => data.rows.clear(),
+                BentoCard::Shortcuts { data, .. } => data.items.clear(),
+            }
+        }
+        save_vault_to_disk(root, &snap).unwrap();
+        save_vault_to_disk(root, &snap).unwrap();
+        assert!(!root.join("guides/deploy.md").exists());
+        assert!(!root.join("files/params/app.yaml").exists());
+        assert!(!root.join("files/params/backup.csv").exists());
+        assert!(source.is_file());
+        let disk = load_vault_from_disk(root, &cfg).unwrap();
+        assert_eq!(serde_json::to_value(disk.cards).unwrap(), serde_json::to_value(&snap.cards).unwrap());
+        save_vault_to_disk(root, &empty).unwrap();
+        save_vault_to_disk(root, &empty).unwrap();
+        assert!(!root.join("boards/b2.json").exists());
+        assert!(!root.join("tables/test.json").exists());
+        assert!(load_vault_from_disk(root, &cfg).unwrap().cards.is_empty());
+    }
+
+    #[test]
+    fn rejected_scan_preserves_unseen_additions_until_accepted_then_allows_deletion() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let cfg = DeviceConfig::default();
+        let mut snap = sample_snapshot(root);
+        save_vault_to_disk(root, &snap).unwrap();
+        let path = root.join("boards/b1.json");
+        let mut board: BoardDiskFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if let BentoCard::Guide { data, .. } = &mut board.cards[0] {
+            let mut extra = data.guides[0].clone();
+            extra.id = "agent".into();
+            extra.file_path = "guides/agent.md".into();
+            fs::write(root.join(&extra.file_path), "external").unwrap();
+            data.guides.push(extra);
+        }
+        if let BentoCard::FileVault { data, .. } = &mut board.cards[1] {
+            let mut extra = data.files[0].clone();
+            extra.id = "external".into();
+            extra.relative_path = "files/params/external.yaml".into();
+            fs::write(root.join(&extra.relative_path), "external").unwrap();
+            data.files.push(extra);
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&board).unwrap()).unwrap();
+        let scan = scan_external_disk_changes(root, &snap, &cfg).unwrap();
+        assert!(!scan.changed_files.is_empty());
+        if let BentoCard::Guide { data, .. } = &mut snap.cards[0] {
+            data.guides.clear();
+            data.active_guide_id = None;
+        }
+        // Delete the known file module before the scan has been accepted.
+        snap.cards.pop();
+        save_vault_to_disk(root, &snap).unwrap();
+        save_vault_to_disk(root, &snap).unwrap();
+        assert!(!root.join("files/params/app.yaml").exists());
+        assert!(root.join("files/params/external.yaml").is_file());
+        assert!(!root.join("guides/deploy.md").exists());
+        let mut accepted = scan_external_disk_changes(root, &snap, &cfg).unwrap().snapshot;
+        assert_eq!(accepted.cards.len(), 1);
+        assert!(matches!(&accepted.cards[0], BentoCard::Guide { data, .. }
+            if data.guides.len() == 1 && data.guides[0].id == "agent"));
+        acknowledge_frontend_snapshot(root, &accepted);
+        if let BentoCard::Guide { data, .. } = &mut accepted.cards[0] {
+            data.guides.clear();
+        }
+        save_vault_to_disk(root, &accepted).unwrap();
+        assert!(!root.join("guides/agent.md").exists());
+        assert!(scan_external_disk_changes(root, &accepted, &cfg).unwrap().changed_files.is_empty());
+    }
+
+    #[test]
+    fn deleting_after_partial_body_write_does_not_leave_a_new_guide_on_disk() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut snap = sample_snapshot(root);
+        let mut empty = snap.clone();
+        empty.cards.clear();
+        initialize_vault_on_disk(root, &empty).unwrap();
+        let external = root.join("files/params/app.yaml");
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external, "unregistered").unwrap();
+        assert!(save_vault_to_disk(root, &snap).is_err());
+        assert!(root.join("guides/deploy.md").exists());
+        snap.cards.clear();
+        save_vault_to_disk(root, &snap).unwrap();
+        assert!(!root.join("guides/deploy.md").exists());
+        assert_eq!(fs::read(&external).unwrap(), b"unregistered");
+    }
+
+    #[test]
+    fn failed_unlink_is_retried_without_resurrecting_a_partially_published_card() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut snap = sample_snapshot(root);
+        let guide = snap.cards.remove(0);
+        save_vault_to_disk(root, &snap).unwrap();
+        // A directory in place of the file fails unlink even under an elevated test account.
+        let blocked = root.join("files/params/app.yaml");
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        snap.cards = vec![guide];
+        assert!(save_vault_to_disk(root, &snap).unwrap_err().contains("app.yaml"));
+        assert!(root.join("guides/deploy.md").is_file());
+        fs::remove_dir(&blocked).unwrap();
+        fs::write(&blocked, "port: 5244\n").unwrap();
+        snap.cards.clear();
+        save_vault_to_disk(root, &snap).unwrap();
+        assert!(!blocked.exists());
+        assert!(!root.join("guides/deploy.md").exists());
+        assert!(load_vault_from_disk(root, &DeviceConfig::default()).unwrap().cards.is_empty());
     }
 
     #[test]

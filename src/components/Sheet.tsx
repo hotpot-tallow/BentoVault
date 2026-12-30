@@ -1,3 +1,4 @@
+import { useVaultDeletion } from '@/lib/vaultDeletion';
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
@@ -17,18 +18,26 @@ import type { CheatsheetBentoCard, CheatsheetColumn, CheatsheetRow } from '@/typ
 import type { Page } from '@/lib/vaultContext';
 import { CopyButton, Empty, Filter, FullWorkspace, IconButton, TagField, useVault } from './shared';
 
+function rowTarget(card: CheatsheetBentoCard, row: CheatsheetRow) {
+  const label = card.data.columns.map((c) => row.cells[c.id]?.trim()).find(Boolean) ?? '';
+  return { kind: 'cheatsheet' as const, cardId: card.id, itemId: row.id, label: label.slice(0, 64) };
+}
+
 function Values({
   card,
   query,
   focus,
   select,
+  onDeleted,
 }: {
   card: CheatsheetBentoCard;
   query: string;
   focus?: string;
+  onDeleted?: (id: string) => void;
   select: (row: CheatsheetRow) => void;
 }) {
   const { columns, rows, viewMode } = card.data;
+  const remove = useVaultDeletion();
   const matches = rows.filter((r) =>
     [...Object.values(r.cells), r.note, ...(r.tags ?? [])]
       .join(' ')
@@ -53,6 +62,25 @@ function Values({
       <button onClick={() => select(r)}>{content}</button>
     );
   }
+  function actions(row: CheatsheetRow) {
+    return (
+      <div className="sheet-actions" onDoubleClick={(e) => e.stopPropagation()}>
+        <IconButton title="编辑条目" onClick={() => select(row)}>
+          <PencilLine size={15} />
+        </IconButton>
+        <IconButton
+          title="删除条目"
+          className="danger"
+          onClick={async (e) => {
+            e.stopPropagation();
+            if (await remove(rowTarget(card, row))) onDeleted?.(row.id);
+          }}
+        >
+          <Trash2 size={15} />
+        </IconButton>
+      </div>
+    );
+  }
   return (
     <div className="sheet-values" ref={holder}>
       {viewMode === 'kv' ? (
@@ -65,9 +93,7 @@ function Values({
                   {value(r, c)}
                 </div>
               ))}
-              <IconButton title="编辑条目" onClick={() => select(r)}>
-                <PencilLine size={14} />
-              </IconButton>
+              {actions(r)}
             </div>
           ))}
         </div>
@@ -78,7 +104,7 @@ function Values({
               {columns.map((c) => (
                 <th key={c.id}>{c.label}</th>
               ))}
-              {focus !== undefined && <th />}
+              <th className="sheet-controls" aria-label="操作" />
             </tr>
           </thead>
           <tbody>
@@ -91,13 +117,7 @@ function Values({
                 {columns.map((c) => (
                   <td key={c.id}>{value(r, c)}</td>
                 ))}
-                {focus !== undefined && (
-                  <td>
-                    <IconButton title="编辑条目" onClick={() => select(r)}>
-                      <PencilLine size={15} />
-                    </IconButton>
-                  </td>
-                )}
+                <td className="sheet-controls">{actions(r)}</td>
               </tr>
             ))}
           </tbody>
@@ -127,7 +147,8 @@ export function SheetEditor({
   item?: string;
   from?: Page | null;
 }) {
-  const { save, notify, open } = useVault();
+  const { save, notify, open, confirm } = useVault();
+  const remove = useVaultDeletion();
   const { columns, rows, viewMode, tablePath } = card.data;
   const [query, setQuery] = useState('');
   const [editing, setEditing] = useState<CheatsheetRow | undefined>(
@@ -143,11 +164,26 @@ export function SheetEditor({
     setEditing(row);
     setChanged(true);
   }
-  function edit(row?: CheatsheetRow, fields = false) {
-    if (changed && !confirm('要放弃当前未保存的修改吗？')) return;
+  async function edit(row?: CheatsheetRow, fields = false) {
+    if (changed) {
+      const ok = await confirm({
+        title: '放弃未保存的修改',
+        message: '要放弃当前未保存的修改吗？',
+        confirmLabel: '放弃修改',
+        cancelLabel: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
     setEditing(row);
     setCols(fields ? columns : undefined);
     setChanged(false);
+  }
+  function onDeleted(id: string) {
+    if (editing?.id === id) {
+      setEditing(undefined);
+      setChanged(false);
+    }
   }
   function saveRow() {
     if (!editing) return;
@@ -160,10 +196,18 @@ export function SheetEditor({
     setQuery('');
     notify('条目已保存');
   }
-  function saveFields() {
+  async function saveFields() {
     if (!cols) return;
     const removed = columns.filter((c) => !cols.some((v) => v.id === c.id));
-    if (removed.length && !confirm('确定删除所选字段及其所有数据？')) return;
+    if (removed.length) {
+      const ok = await confirm({
+        title: '删除字段',
+        message: '确定删除所选字段及其所有数据？',
+        confirmLabel: '确认删除',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
     commit({
       columns: cols,
       rows: rows.map((r) => ({
@@ -184,8 +228,17 @@ export function SheetEditor({
     copy.splice(i + d, 0, ...copy.splice(i, 1));
     update(copy);
   }
-  function handleBack() {
-    if (changed && !confirm('有未保存的修改，确定放弃并返回？')) return;
+  async function handleBack() {
+    if (changed) {
+      const ok = await confirm({
+        title: '放弃未保存的修改',
+        message: '有未保存的修改，确定放弃并返回？',
+        confirmLabel: '放弃并返回',
+        cancelLabel: '继续编辑',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
     open(from ?? null);
   }
   return (
@@ -339,11 +392,8 @@ export function SheetEditor({
               {rows.some((r) => r.id === editing.id) && (
                 <button
                   className="btn danger"
-                  onClick={() => {
-                    if (confirm('确定删除此条目？')) {
-                      commit({ rows: rows.filter((r) => r.id !== editing.id) });
-                      setEditing(undefined);
-                    }
+                  onClick={async () => {
+                    if (await remove(rowTarget(card, editing))) onDeleted(editing.id);
                   }}
                 >
                   <Trash2 />
@@ -363,7 +413,7 @@ export function SheetEditor({
           </section>
         )}
         <div className="expanded-panel fill-pane">
-          <Values card={card} query={query} focus={editing?.id ?? ''} select={edit} />
+          <Values card={card} query={query} focus={editing?.id ?? ''} select={edit} onDeleted={onDeleted} />
         </div>
       </div>
     </FullWorkspace>

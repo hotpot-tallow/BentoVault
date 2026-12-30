@@ -53,6 +53,16 @@ git push origin v0.1.0
 
 ---
 
+## 本地构建 Android
+
+每次重新生成 Android 工程后，在项目根目录运行安全区补丁，再构建 APK。补丁可重复运行，GitHub Actions 已自动执行。不要直接修改会被重新生成的 `src-tauri/gen`。
+
+```powershell
+npx tauri android init --ci
+node scripts/patch-android-insets.mjs
+npx tauri android build --apk --target aarch64
+```
+
 ## 日常发版流程（以后每次更新只需 2 步）
 
 改完代码后：

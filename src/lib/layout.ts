@@ -1,4 +1,4 @@
-import type { BentoCard, DesktopGridRect, MobileGridItem } from '@/types/vault';
+import type { BentoCard, Board, DesktopGridRect, MobileGridItem } from '@/types/vault';
 
 export const sizes = [
   [4, 2],
@@ -80,4 +80,17 @@ export function nextLayout(cards: BentoCard[], w = 6, h = 3) {
       height: 'regular',
     } as MobileGridItem,
   };
+}
+
+export function reorderBoards(boards: Board[], id: string, toIndex: number): Board[] {
+  const sorted = [...boards].sort((a, b) => a.order - b.order);
+  const from = sorted.findIndex((b) => b.id === id);
+  if (from < 0) return boards;
+  const clamped = clamp(toIndex, 0, sorted.length - 1);
+  if (clamped === from && sorted.every((b, idx) => b.order === idx)) {
+    return boards;
+  }
+  const [moved] = sorted.splice(from, 1);
+  sorted.splice(clamped, 0, moved);
+  return sorted.map((b, order) => (b.order === order ? b : { ...b, order }));
 }

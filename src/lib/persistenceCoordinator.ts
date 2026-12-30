@@ -5,8 +5,14 @@ export interface MergeResult {
   conflictCardIds: string[];
 }
 
+// A Tauri round trip can reorder properties (notably table cells) and
+// serialize absent optional properties as null. Neither is an edit.
 function stableJson(value: unknown): string {
-  return JSON.stringify(value);
+  return JSON.stringify(value, (_, field) => {
+    if (field == null) return undefined;
+    if (typeof field !== 'object' || Array.isArray(field)) return field;
+    return Object.fromEntries(Object.keys(field).sort().map((key) => [key, field[key]]));
+  });
 }
 
 /**
@@ -92,7 +98,8 @@ export function mergeConcurrentLocalEdits(
   for (const bc of base.cards) {
     if (!localCards.has(bc.id)) {
       const rc = remoteCards.get(bc.id);
-      if (rc && stableJson(rc) === stableJson(bc)) {
+      if (rc && (stableJson(rc) === stableJson(bc) ||
+        (rc.type === 'fileVault' && bc.type === 'fileVault' && withoutAccessStats(rc) === withoutAccessStats(bc)))) {
         merged.cards = merged.cards.filter((c) => c.id !== bc.id);
       }
     }
@@ -177,9 +184,13 @@ function buildLocalConflictPath(relPath: string): string {
 }
 
 function withoutAccessStats(value: BentoCard | VaultFileItem): string {
-  return JSON.stringify(value, (key, field) =>
-    key === 'openCount' || key === 'lastOpenedAt' ? undefined : field,
-  );
+  const strip = ({ openCount: _count, lastOpenedAt: _time, ...file }: VaultFileItem) => file;
+  if ('relativePath' in value) return stableJson(strip(value));
+  if (value.type !== 'fileVault') return stableJson(value);
+  return stableJson({
+    ...value,
+    data: { ...value.data, sortMode: value.data.sortMode ?? 'frequent', files: value.data.files.map(strip) },
+  });
 }
 
 function pathKey(path: string): string {
@@ -280,6 +291,9 @@ function mergeSameCard(
           out.data.guides = out.data.guides.filter((g) => g.id !== bg.id);
         }
       }
+    }
+    if (out.data.activeGuideId && !out.data.guides.some((g) => g.id === out.data.activeGuideId)) {
+      out.data.activeGuideId = out.data.guides[0]?.id;
     }
     return out;
   }
@@ -391,7 +405,7 @@ function mergeSameCard(
     for (const bf of base.data.files) {
       if (!localMap.has(bf.id)) {
         const rf = remoteMap.get(bf.id);
-        if (rf && stableJson(rf) === stableJson(bf)) {
+        if (rf && withoutAccessStats(rf) === withoutAccessStats(bf)) {
           out.data.files = out.data.files.filter((f) => f.id !== bf.id);
         }
       }
@@ -807,6 +821,7 @@ export class SnapshotSaveController {
     if (!forceRetry && this.revision === this.persistedRev) return Promise.resolve();
 
     const startEpoch = this.epoch;
+    let attemptedRev = this.persistedRev;
     const loop = (async () => {
       if (this.activeAckPromise || this.pendingAckSnapshot) {
         await this.flushPendingAck();
@@ -821,6 +836,7 @@ export class SnapshotSaveController {
       ) {
         attemptForce = false;
         const targetRev = this.revision;
+        attemptedRev = targetRev;
         const snap = this.latestSnapshot;
         try {
           await this.saveFn(snap);
@@ -845,6 +861,11 @@ export class SnapshotSaveController {
     const tracked = loop.finally(() => {
       if (this.activeSavePromise === tracked) {
         this.activeSavePromise = null;
+        // An edit can land between the loop's final check and this microtask.
+        // Do not strand it or spin on a failed revision / acknowledgement.
+        if (this.revision > attemptedRev && !this.pendingAckSnapshot) {
+          return this.ensureSaveLoop();
+        }
       }
     });
     this.activeSavePromise = tracked;

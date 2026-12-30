@@ -1,4 +1,4 @@
-﻿import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+﻿import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowDownToLine,
@@ -18,6 +18,8 @@ import {
   Sun,
   TriangleAlert,
 } from 'lucide-react';
+import { ConfirmController } from '@/lib/confirmController';
+import { reorderBoards } from '@/lib/layout';
 import { SnapshotSaveController } from '@/lib/persistenceCoordinator';
 import { checkForAppUpdate, type AvailableUpdate } from '@/lib/updater';
 import { cn, formatRelativeTime } from '@/lib/utils';
@@ -25,6 +27,7 @@ import { isTauriRuntime, vaultService } from '@/services/mockVaultService';
 import type { Board, BootstrapState, VaultSnapshot } from '@/types/vault';
 import { Grid } from '@/components/Grid';
 import { ApplyTemplateDialog } from '@/components/BoardTemplatePicker';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { BoardEditor, CardEditor } from '@/components/Organize';
 import { Onboarding } from '@/components/Onboarding';
 import { UpdateModal } from '@/components/UpdateModal';
@@ -32,7 +35,7 @@ import { Conflicts, SearchPalette, Settings } from '@/components/VaultTools';
 import { SheetEditor } from '@/components/Sheet';
 import { ShortcutEditor } from '@/components/Shortcuts';
 import { Icon, IconButton, now } from '@/components/shared';
-import { type Page, useVault, VaultContext } from '@/lib/vaultContext';
+import { type ConfirmOptions, type Page, useVault, VaultContext } from '@/lib/vaultContext';
 
 const GuideEditor = lazy(() => import('@/components/GuideEditor'));
 const FileViewer = lazy(() => import('@/components/FileViewer'));
@@ -196,27 +199,209 @@ function Header({ narrow, busy, sync }: { narrow: boolean; busy: boolean; sync: 
 
 function Tabs({ compact = false }: { compact?: boolean }) {
   const { vault, change, open } = useVault();
+  const navRef = useRef<HTMLElement>(null);
+  const tabRefs = useRef(new Map<string, HTMLButtonElement>());
+  const suppressClickRef = useRef(false);
   const active = useRef<HTMLButtonElement>(null);
+  const [drag, setDrag] = useState<{ id: string; boards: Board[] } | null>(null);
+
+  const ordered = [...vault.boards].sort((a, b) => a.order - b.order);
+  const displayed = drag ? drag.boards : ordered;
+
   useEffect(() => {
-    active.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-  }, [vault.activeBoardId]);
+    if (!drag) {
+      active.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+    }
+  }, [vault.activeBoardId, drag]);
+
+  function commitOrder(boardId: string, toIndex: number) {
+    change((s) => {
+      const next = reorderBoards(s.boards, boardId, toIndex);
+      return next === s.boards ? s : { ...s, boards: next };
+    });
+  }
+
+  function startTabDrag(e: ReactPointerEvent<HTMLButtonElement>, board: Board) {
+    if (e.button !== 0 || !e.isPrimary || ordered.length <= 1) return;
+    const nav = navRef.current;
+    if (!nav) return;
+
+    const navEl = nav;
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const isTouch = e.pointerType === 'touch';
+    const fromIndex = ordered.findIndex((b) => b.id === board.id);
+    if (fromIndex < 0) return;
+
+    let activeDrag = false;
+    let latestTargetIndex = fromIndex;
+    let initialScrollLeft = navEl.scrollLeft;
+    let draggedInitialMidX = 0;
+    let otherMidXs: number[] = [];
+    let touchTimer: number | undefined;
+
+    function beginDrag() {
+      if (activeDrag) return;
+      const host = navRef.current;
+      if (!host) return;
+      const navRect = host.getBoundingClientRect();
+      initialScrollLeft = host.scrollLeft;
+
+      const mids: number[] = [];
+      for (const item of ordered) {
+        const el = tabRefs.current.get(item.id);
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        const mid = r.left - navRect.left + initialScrollLeft + r.width / 2;
+        if (item.id === board.id) {
+          draggedInitialMidX = mid;
+        } else {
+          mids.push(mid);
+        }
+      }
+      otherMidXs = mids.sort((a, b) => a - b);
+      activeDrag = true;
+      try {
+        host.setPointerCapture(pointerId);
+      } catch {
+        // Ignore if pointer already released
+      }
+      setDrag({ id: board.id, boards: ordered });
+    }
+
+    if (isTouch) {
+      touchTimer = window.setTimeout(() => {
+        beginDrag();
+      }, 220);
+    }
+
+    function cleanup() {
+      if (touchTimer !== undefined) {
+        window.clearTimeout(touchTimer);
+        touchTimer = undefined;
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      navEl.removeEventListener('lostpointercapture', onEnd);
+    }
+
+    function onMove(ev: PointerEvent) {
+      if (ev.pointerId !== pointerId) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+
+      if (!activeDrag) {
+        if (isTouch) {
+          if (Math.hypot(dx, dy) > 8) {
+            cleanup();
+          }
+          return;
+        }
+        if (Math.abs(dy) > 24 && Math.abs(dx) < 6) {
+          cleanup();
+          return;
+        }
+        if (Math.abs(dx) < 6) return;
+        beginDrag();
+      }
+
+      const host = navRef.current;
+      if (!host) return;
+      const navRect = host.getBoundingClientRect();
+      if (ev.clientX < navRect.left + 28) {
+        host.scrollLeft -= 10;
+      } else if (ev.clientX > navRect.right - 28) {
+        host.scrollLeft += 10;
+      }
+
+      const currentCenterX = draggedInitialMidX + dx + (host.scrollLeft - initialScrollLeft);
+      let nextIndex = 0;
+      for (const mid of otherMidXs) {
+        if (currentCenterX > mid) nextIndex += 1;
+      }
+
+      if (nextIndex !== latestTargetIndex) {
+        latestTargetIndex = nextIndex;
+        setDrag({ id: board.id, boards: reorderBoards(ordered, board.id, nextIndex) });
+      }
+    }
+
+    function onEnd(ev: PointerEvent) {
+      if (ev.pointerId !== pointerId) return;
+      cleanup();
+      if (navEl.hasPointerCapture?.(pointerId)) {
+        try {
+          navEl.releasePointerCapture(pointerId);
+        } catch {
+          // Ignore already released capture
+        }
+      }
+      if (!activeDrag) return;
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+      if (ev.type === 'pointerup' && latestTargetIndex !== fromIndex) {
+        commitOrder(board.id, latestTargetIndex);
+      }
+      setDrag(null);
+    }
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    navEl.addEventListener('lostpointercapture', onEnd);
+  }
+
   return (
-    <nav className="scroll-row board-tabs" aria-label="看板">
-      {[...vault.boards]
-        .sort((a, b) => a.order - b.order)
-        .map((b) => (
+    <nav
+      ref={navRef}
+      className={cn('scroll-row board-tabs', drag && 'dragging-tabs')}
+      aria-label="看板"
+    >
+      {displayed.map((b, idx) => {
+        const isCurrent = vault.activeBoardId === b.id;
+        const isDragging = drag?.id === b.id;
+        const hint =
+          (b.description ? b.description + ' · ' : '') +
+          (ordered.length > 1 ? '拖动可调整顺序 · 双击编辑看板' : '双击编辑看板');
+        return (
           <button
-            ref={vault.activeBoardId === b.id ? active : null}
-            className={vault.activeBoardId === b.id ? 'current' : ''}
+            ref={(el) => {
+              if (el) tabRefs.current.set(b.id, el);
+              else tabRefs.current.delete(b.id);
+              if (isCurrent) active.current = el;
+            }}
+            className={cn(isCurrent && 'current', isDragging && 'dragging-tab')}
             key={b.id}
-            title={b.description}
-            onClick={() => change((s) => ({ ...s, activeBoardId: b.id }))}
-            onDoubleClick={() => open({ kind: 'board', id: b.id })}
+            title={hint}
+            onPointerDown={(e) => startTabDrag(e, b)}
+            onClick={() => {
+              if (suppressClickRef.current) return;
+              change((s) => ({ ...s, activeBoardId: b.id }));
+            }}
+            onDoubleClick={() => {
+              if (suppressClickRef.current) return;
+              open({ kind: 'board', id: b.id });
+            }}
+            onKeyDown={(e) => {
+              if (!e.altKey || ordered.length <= 1) return;
+              if (e.key === 'ArrowLeft' && idx > 0) {
+                e.preventDefault();
+                commitOrder(b.id, idx - 1);
+              } else if (e.key === 'ArrowRight' && idx < ordered.length - 1) {
+                e.preventDefault();
+                commitOrder(b.id, idx + 1);
+              }
+            }}
           >
             <Icon name={b.icon} size={16} />
             {b.name}
           </button>
-        ))}
+        );
+      })}
       <i className="divider" />
       <button title="新建看板" onClick={() => open({ kind: 'board' })}>
         <Plus size={16} />
@@ -279,6 +464,22 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
   const [storageError, setStorageError] = useState<string | null>(null);
   const [deferredPullTick, setDeferredPullTick] = useState(0);
   const [toast, setToast] = useState('');
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmOptions | null>(null);
+  const confirmControllerRef = useRef<ConfirmController | null>(null);
+  if (!confirmControllerRef.current) {
+    confirmControllerRef.current = new ConfirmController(setConfirmRequest);
+  }
+  const confirm = useCallback((options: ConfirmOptions) => {
+    return confirmControllerRef.current!.request(options);
+  }, []);
+  const resolveConfirm = useCallback((accepted: boolean) => {
+    confirmControllerRef.current!.resolve(accepted);
+  }, []);
+  useEffect(() => {
+    return () => {
+      confirmControllerRef.current?.dispose();
+    };
+  }, []);
   const lastSyncedWebdavRef = useRef(JSON.stringify(initial.webdav));
   const lastUserPushRevRef = useRef(0);
   const initialSyncDoneRef = useRef(false);
@@ -560,14 +761,26 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
   }, [page, vault, deferredPullTick, tryFlushDeferredPull]);
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
+    window.BentoVaultBars?.postMessage(dark ? 'dark' : 'light');
   }, [dark]);
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (document.querySelector('[data-modal-locked="true"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (!document.querySelector('[data-dirty="true"]') || confirm('放弃未保存的内容并打开搜索？'))
+        if (!document.querySelector('[data-dirty="true"]')) {
           open({ kind: 'search' });
+          return;
+        }
+        void confirm({
+          title: '放弃未保存的修改',
+          message: '当前有未保存的内容，确定放弃修改并打开搜索？',
+          confirmLabel: '放弃并搜索',
+          cancelLabel: '继续编辑',
+          tone: 'warning',
+        }).then((accepted) => {
+          if (accepted) open({ kind: 'search' });
+        });
       } else if (!page && e.key === 'Escape') setEdit(false);
     }
     function preventLoss(e: BeforeUnloadEvent) {
@@ -582,7 +795,7 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('beforeunload', preventLoss);
     };
-  }, [page, storageError]);
+  }, [page, storageError, confirm]);
   const recordFileAccess = useCallback(
     (cardId: string, fileId: string) => {
       const accessedAt = now();
@@ -629,6 +842,7 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
         ensurePersistedBeforeUpdate,
         platform,
         open,
+        confirm,
         recordFileAccess,
         openFile,
         availableUpdate,
@@ -680,6 +894,9 @@ function Workspace({ initial, platform }: { initial: VaultSnapshot; platform: st
           <Suspense fallback={<div className="toast">正在加载编辑器…</div>}>
             <Dialogs page={page} />
           </Suspense>
+        )}
+        {confirmRequest && (
+          <ConfirmDialog request={confirmRequest} onResolve={resolveConfirm} />
         )}
         <Toast message={toast} />
       </div>

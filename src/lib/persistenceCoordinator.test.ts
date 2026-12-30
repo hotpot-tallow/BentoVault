@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createSeedVault } from '@/data/seedVault';
+import { deleteFromSnapshot } from './vaultDeletion';
 import {
   mergeConcurrentLocalEdits,
   SnapshotSaveController,
@@ -255,8 +256,9 @@ describe('persistenceCoordinator (P0-B / P0-C / P0-3 / P0-I regressions)', () =>
     const baseCount = localFv.data.files[0].openCount ?? 0;
 
     // Local ONLY opens the file (metadata update); remote updates the actual textContent
+    const nextOpenedAt = new Date(Date.now() + 60_000).toISOString();
     localFv.data.files[0].openCount = baseCount + 1;
-    localFv.data.files[0].lastOpenedAt = '2026-12-30T10:00:00.000Z';
+    localFv.data.files[0].lastOpenedAt = nextOpenedAt;
     remoteFv.data.files[0].textContent = 'new-from-webdav';
 
     // Also test renaming guide & cheatsheet card titles locally while remote updates their bodies
@@ -280,7 +282,7 @@ describe('persistenceCoordinator (P0-B / P0-C / P0-3 / P0-I regressions)', () =>
     const mergedFv = merged.cards.find((c): c is FileVaultBentoCard => c.id === 'card-overview-files')!;
     expect(mergedFv.data.files[0].textContent).toBe('new-from-webdav');
     expect(mergedFv.data.files[0].openCount).toBe(baseCount + 1);
-    expect(mergedFv.data.files[0].lastOpenedAt).toBe('2026-12-30T10:00:00.000Z');
+    expect(mergedFv.data.files[0].lastOpenedAt).toBe(nextOpenedAt);
 
     const mergedGuide = merged.cards.find((c): c is GuideBentoCard => c.id === 'card-overview-guide')!;
     expect(mergedGuide.title).toBe('本地重命名攻略模块');
@@ -517,5 +519,77 @@ describe('persistenceCoordinator (P0-B / P0-C / P0-3 / P0-I regressions)', () =>
     // Verify deleted parent board was restored so no card is orphaned!
     expect(merged.boards.some((b) => b.id === 'board-hardware')).toBe(true);
     expect(merged.cards.some((c) => c.id === localHwCard.id)).toBe(true);
+  });
+});
+
+describe('deleting during WebDAV sync', () => {
+  it('acknowledges the pulled snapshot before saving deletions despite Rust field order, nulls and access stats', async () => {
+    const base = createSeedVault();
+    const events: string[] = [];
+    const ctrl = new SnapshotSaveController(base, async () => { events.push('save'); },
+      () => {}, async () => { events.push('ack'); });
+    const { baseSnapshot, baseRev } = await ctrl.beginSync();
+    const remote = structuredClone(base);
+    const guide = remote.cards.find((c) => c.type === 'guide')!;
+    const file = remote.cards.find((c) => c.type === 'fileVault')!;
+    const sheet = remote.cards.find((c) => c.type === 'cheatsheet')!;
+    const shortcuts = remote.cards.find((c) => c.type === 'shortcuts')!;
+    const module = remote.cards.find((c) => c.type === 'guide' && c.id !== guide.id)!;
+    for (const [card, id] of [
+      [guide, guide.data.guides[0].id], [file, file.data.files[0].id],
+      [sheet, sheet.data.rows[0].id], [shortcuts, shortcuts.data.items[0].id],
+    ] as const) {
+      ctrl.noteUserEdit(deleteFromSnapshot(ctrl.getLatestSnapshot(), {
+        kind: card.type, cardId: card.id, itemId: id, label: '',
+      }));
+    }
+    ctrl.noteUserEdit(deleteFromSnapshot(ctrl.getLatestSnapshot(), {
+      kind: 'card', cardId: module.id, label: module.title,
+    }));
+    expect(events).toEqual([]);
+    const reorder = <T extends object>(v: T) => Object.fromEntries(Object.entries(v).reverse()) as T;
+    guide.data.guides[0] = reorder(guide.data.guides[0]);
+    guide.data.guides[1].markdown = 'actual remote change';
+    file.data.files[0].openCount = 100;
+    sheet.data.rows[0].cells = reorder(sheet.data.rows[0].cells);
+    shortcuts.data.items[0] = reorder(shortcuts.data.items[0]);
+    Object.assign(shortcuts.data.items[0], { note: shortcuts.data.items[0].note ?? null });
+    remote.cards[remote.cards.indexOf(module)] = reorder(module);
+    const { nextSnapshot } = ctrl.endSync(true, baseSnapshot, baseRev, remote, false);
+    expect(await ctrl.flushBeforeExit()).toBe(true);
+    expect(events).toEqual(['ack', 'save']);
+    const cards = nextSnapshot!.cards;
+    expect(cards.some((c) => c.id === module.id)).toBe(false);
+    expect(cards.find((c) => c.type === 'guide')!.data.guides).toEqual(guide.data.guides.slice(1));
+    expect(cards.find((c) => c.type === 'fileVault')!.data.files).toEqual(file.data.files.slice(1));
+    expect(cards.find((c) => c.type === 'cheatsheet')!.data.rows).toEqual(sheet.data.rows.slice(1));
+    expect(cards.find((c) => c.type === 'shortcuts')!.data.items).toEqual(shortcuts.data.items.slice(1));
+  });
+
+  it('persists a deletion queued between the last save and its promise cleanup', async () => {
+    const base = createSeedVault();
+    const saved: VaultSnapshot[] = [];
+    const ctrl = new SnapshotSaveController(base, async (snap) => { saved.push(snap); }, () => {});
+    ctrl.noteUserEdit(cloneWithTheme(base, 'dark'));
+    await Promise.resolve();
+    const card = base.cards[0];
+    ctrl.noteUserEdit(deleteFromSnapshot(ctrl.getLatestSnapshot(), {
+      kind: 'card', cardId: card.id, label: card.title,
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(saved).toHaveLength(2);
+    expect(saved[1].cards.some((c) => c.id === card.id)).toBe(false);
+    expect(ctrl.canAcceptExternalDiskReload()).toBe(true);
+  });
+
+  it('preserves genuinely changed remote content on a delete/edit conflict', () => {
+    const base = createSeedVault();
+    const remote = cloneWithGuideText(base, 'new remote body');
+    const guide = remote.cards.find((c) => c.type === 'guide')!;
+    const local = deleteFromSnapshot(base, {
+      kind: 'guide', cardId: guide.id, itemId: guide.data.guides[0].id, label: '',
+    });
+    const { merged } = mergeConcurrentLocalEdits(base, local, remote);
+    expect(merged.cards.find((c) => c.type === 'guide')!.data.guides[0].markdown).toBe('new remote body');
   });
 });

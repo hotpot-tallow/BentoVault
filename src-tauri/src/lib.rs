@@ -151,7 +151,11 @@ fn load_vault_snapshot(app: AppHandle) -> Result<VaultSnapshot, String> {
 }
 
 #[tauri::command]
-fn save_vault_snapshot(app: AppHandle, snapshot: VaultSnapshot) -> Result<(), String> {
+fn save_vault_snapshot(
+    app: AppHandle,
+    snapshot: VaultSnapshot,
+    imported_ids: Option<Vec<String>>,
+) -> Result<(), String> {
     let cfg_dir = config_dir(&app)?;
     let mut device_cfg = storage::load_device_config(&cfg_dir);
     let root = match device_cfg.vault_root_path {
@@ -169,6 +173,7 @@ fn save_vault_snapshot(app: AppHandle, snapshot: VaultSnapshot) -> Result<(), St
         ));
     }
 
+    storage::acknowledge_imports(&root, imported_ids.as_deref().unwrap_or_default());
     storage::save_vault_to_disk(&root, &snapshot)?;
     storage::set_webdav_for_vault(&mut device_cfg, &root, snapshot.webdav.clone());
     storage::save_device_config(&cfg_dir, &device_cfg)
@@ -269,6 +274,7 @@ async fn test_webdav_connection_cmd(webdav_config: WebDavConfig) -> WebDavTestRe
 async fn trigger_webdav_sync(
     app: AppHandle,
     snapshot: VaultSnapshot,
+    imported_ids: Option<Vec<String>>,
 ) -> Result<SyncRunResult, String> {
     let cfg_dir = config_dir(&app)?;
     let mut device_cfg = storage::load_device_config(&cfg_dir);
@@ -283,6 +289,7 @@ async fn trigger_webdav_sync(
     }
     storage::set_webdav_for_vault(&mut device_cfg, &root, snapshot.webdav.clone());
     storage::save_device_config(&cfg_dir, &device_cfg)?;
+    storage::acknowledge_imports(&root, imported_ids.as_deref().unwrap_or_default());
     webdav::sync_vault_with_webdav(&root, &snapshot, &device_cfg).await
 }
 
@@ -342,12 +349,14 @@ async fn check_manifest_update_cmd(endpoint_url: String) -> Result<ManifestUpdat
 
 #[tauri::command]
 fn open_external_url_native(app: AppHandle, url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("仅允许打开 HTTP/HTTPS 下载链接".to_string());
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")) {
+        return Err("仅允许打开 HTTP、HTTPS 或邮件链接".to_string());
     }
     app.opener()
-        .open_url(&url, None::<&str>)
-        .map_err(|e| format!("无法打开下载链接: {}", e))
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| format!("无法打开链接: {}", e))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

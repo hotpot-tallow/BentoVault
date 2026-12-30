@@ -1,3 +1,4 @@
+import { useVaultDeletion } from '@/lib/vaultDeletion';
 import { useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ArrowDown,
@@ -80,6 +81,7 @@ function SizeControls({ card, resize }: { card: BentoCard; resize: Resize }) {
 
 function CardMenu({ card, resize }: { card: BentoCard; resize: Resize }) {
   const { vault, open, change, notify } = useVault();
+  const remove = useVaultDeletion();
   async function relocate(boardId: string, copy: boolean) {
     if (
       copy &&
@@ -115,10 +117,6 @@ function CardMenu({ card, resize }: { card: BentoCard; resize: Resize }) {
       };
     });
     notify(copy ? '已创建模块副本' : '已移动至目标看板');
-  }
-  function remove() {
-    if (!confirm('删除「' + card.title + '」及其中的所有内容？此操作无法恢复。')) return;
-    change((s) => ({ ...s, cards: s.cards.filter((c) => c.id !== card.id) }));
   }
   return (
     <Popover label="模块菜单" trigger={<Ellipsis size={19} />}>
@@ -178,7 +176,7 @@ function CardMenu({ card, resize }: { card: BentoCard; resize: Resize }) {
             className="danger"
             onClick={() => {
               close();
-              remove();
+              void remove({ kind: 'card', cardId: card.id, label: card.title });
             }}
           >
             <Trash2 />

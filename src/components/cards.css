@@ -200,8 +200,19 @@
   text-align: left;
   isolation: isolate;
 }
-.guide-entry {
+.guide-entry-wrap,
+.guide-card-wrap {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+.guide-entry-wrap {
+  flex: 1 0 auto;
   border-top: 1px solid var(--hair);
+}
+.guide-entry-wrap .guide-entry {
+  min-width: 0;
+  padding-right: 38px;
   min-height: 103px;
   max-height: 145px;
 }
@@ -482,7 +493,9 @@
   display: flex;
   align-items: flex-start;
   gap: 14px;
-  padding: 16px;
+  padding: 16px 46px 16px 16px;
+  width: 100%;
+  min-width: 0;
   border-radius: 16px;
   border: 1px solid var(--line);
   background: var(--surface);
@@ -621,15 +634,27 @@ tbody tr:hover {
   gap: 7px;
   font-size: 13px;
 }
-.kv-grid .panel .icon-btn {
-  position: absolute;
-  bottom: 3px;
-  right: 3px;
-  opacity: 0;
+.kv-grid .sheet-actions {
+  justify-self: end;
 }
-.kv-grid .panel:hover .icon-btn,
-.kv-grid .panel .icon-btn:focus-visible {
-  opacity: 1;
+.sheet-actions,
+.quick-actions {
+  display: flex;
+  width: max-content;
+  align-items: center;
+  gap: 2px;
+}
+.sheet-table :is(td, th).sheet-controls {
+  width: 1%;
+  padding-inline: 2px;
+  position: sticky;
+  right: 0;
+}
+.sheet-table td.sheet-controls {
+  background: var(--surface);
+}
+.sheet-table tr:hover td.sheet-controls {
+  background: var(--subtle);
 }
 .kv-grid .line small {
   min-width: 55px;
@@ -659,18 +684,14 @@ tbody tr:hover {
   min-width: 0;
   max-height: 100px;
 }
-.quick .quick-edit {
+.quick-actions {
   position: absolute;
-  right: 8px;
-  bottom: 4px;
-  opacity: 0;
-  width: 23px;
-  height: 22px;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  border-radius: 9px;
   background: var(--surface);
-}
-.quick:hover .quick-edit,
-.quick .quick-edit:focus-visible {
-  opacity: 1;
+  box-shadow: var(--shadow);
 }
 .shortcut {
   display: flex;
@@ -1097,7 +1118,7 @@ tbody tr:hover {
   transition: opacity 0.15s;
 }
 .guide-entry:is(:hover, :focus-visible) .guide-path,
-.guide-entry:only-of-type .guide-path {
+.guide-entry-wrap:only-of-type .guide-path {
   opacity: 1;
 }
 .checklist {
@@ -1182,4 +1203,74 @@ tbody tr:hover {
 }
 .bento:not(.mobile-grid) .tile[data-height='2'] .tile-head {
   padding-block: 9px 8px;
+}
+
+.guide-entry-wrap .row-delete,
+.guide-card-wrap .row-delete {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.guide-card-wrap .row-delete {
+  right: 8px;
+  top: 26px;
+}
+.guide-entry .row-arrow {
+  position: absolute;
+  right: 7px;
+  display: none;
+}
+:is(.quick-actions, .sheet-actions) .icon-btn {
+  width: 27px;
+  height: 27px;
+}
+.icon-btn.danger {
+  color: var(--rose);
+}
+.icon-btn.danger:is(:hover, :focus-visible):not(:disabled) {
+  color: var(--rose);
+  background: color-mix(in srgb, var(--rose) 12%, var(--surface));
+}
+@media (hover: hover) and (pointer: fine) and (min-width: 768px) {
+  .tile :is(.row-delete, .quick-actions, .sheet-actions) {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.14s;
+  }
+  .tile :is(.file-row-wrap, .guide-entry-wrap, .quick, tr, .panel):is(:hover, :focus-within)
+    :is(.row-delete, .quick-actions, .sheet-actions) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .guide-entry-wrap:not(:hover, :focus-within) .row-arrow {
+    display: block;
+  }
+  .tile .kv-grid .panel {
+    padding-right: 42px;
+    min-height: 68px;
+  }
+  .tile .kv-grid .sheet-actions {
+    position: absolute;
+    right: 5px;
+    top: 50%;
+    transform: translateY(-50%);
+    flex-direction: column;
+  }
+}
+@media (hover: none), (pointer: coarse), (max-width: 767px) {
+  :is(.quick-actions, .sheet-actions) .icon-btn,
+  .icon-btn.row-delete {
+    width: 36px;
+    height: 36px;
+  }
+  .tile .quick .shortcut {
+    padding-right: 84px;
+  }
+  .tile .quick .shortcut > svg {
+    display: none;
+  }
+  .tile .shortcut-grid {
+    grid-template-columns: 1fr;
+  }
 }

@@ -4,6 +4,12 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-width: calc(100% - var(--safe-left) - var(--safe-right));
+  --safe-height: calc(100dvh - var(--safe-top) - var(--safe-bottom));
   font-family:
     Inter,
     -apple-system,
@@ -45,6 +51,13 @@
   background: var(--canvas);
   font-synthesis: none;
   -webkit-font-smoothing: antialiased;
+}
+/* Also guard against WebViews that report cutouts after native consumption. */
+:root.native-insets {
+  --safe-top: 0px;
+  --safe-right: 0px;
+  --safe-bottom: 0px;
+  --safe-left: 0px;
 }
 :root.dark {
   color-scheme: dark;
@@ -286,6 +299,7 @@ button.chosen,
 }
 .app {
   min-height: 100dvh;
+  padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
   background:
     radial-gradient(
       ellipse at 18% 0%,
@@ -311,6 +325,7 @@ button.chosen,
   margin-bottom: 22px;
 }
 .topbar {
+  padding-top: var(--safe-top);
   background: color-mix(in srgb, var(--surface) 96%, transparent);
   border-bottom: 1px solid var(--line);
 }
@@ -424,6 +439,17 @@ kbd {
 }
 .board-tabs {
   gap: 5px;
+  touch-action: pan-x;
+  padding-block: 4px;
+  margin-block: -4px;
+}
+.board-tabs.dragging-tabs {
+  user-select: none;
+  touch-action: none;
+  cursor: grabbing;
+}
+.board-tabs.dragging-tabs button {
+  cursor: grabbing;
 }
 .board-tabs button {
   color: var(--body);
@@ -433,6 +459,7 @@ kbd {
   height: 36px;
   border-radius: 10px;
   gap: 8px;
+  border: 1px solid transparent;
 }
 .board-tabs button:hover {
   background: var(--layer);
@@ -442,6 +469,17 @@ kbd {
   background: var(--highlight);
   color: var(--brand);
   font-weight: 600;
+}
+.board-tabs .dragging-tab,
+.board-tabs .dragging-tab:hover,
+.board-tabs .dragging-tab:active {
+  position: relative;
+  z-index: 2;
+  background: var(--surface);
+  color: var(--brand);
+  border-color: color-mix(in srgb, var(--brand) 48%, var(--line));
+  box-shadow: var(--float);
+  transform: scale(1.03);
 }
 .board-tabs button:last-child {
   color: var(--muted);
@@ -599,6 +637,14 @@ main.shell > footer.line span:last-child {
   }
   .global-search {
     flex-basis: 280px;
+    min-width: 0;
+  }
+  .global-search span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .utilities {
+    flex-shrink: 0;
   }
   .board-tabs button {
     font-size: 13px;
@@ -606,6 +652,12 @@ main.shell > footer.line span:last-child {
   }
   .board-tabs {
     gap: 2px;
+  }
+}
+@media (min-width: 768px) and (max-width: 970px) {
+  .global-search kbd,
+  .utilities .update-pill span {
+    display: none;
   }
 }
 @media (max-width: 767px) {
@@ -654,7 +706,7 @@ main.shell > footer.line span:last-child {
     gap: 5px;
   }
   .narrow {
-    padding-bottom: max(18px, env(safe-area-inset-bottom));
+    padding-bottom: max(18px, var(--safe-bottom));
   }
 }
 @media (max-width: 359px) {

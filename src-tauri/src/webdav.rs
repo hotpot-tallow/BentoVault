@@ -1066,6 +1066,7 @@ pub async fn pull_initial_vault_from_webdav(
         remote_identity: Some(webdav_remote_identity(cfg)),
         last_synced_at: None,
         files: HashMap::new(),
+        pending_remote_deletes: HashMap::new(),
         conflicts: Vec::new(),
     };
 
@@ -1186,8 +1187,8 @@ pub async fn sync_vault_with_webdav(
     let _op_guard = lock_webdav_op().await;
 
     let cfg = &device_cfg.webdav;
-    let mut manifest = load_manifest(root);
     if !cfg.enabled || cfg.endpoint_url.trim().is_empty() {
+        let manifest = load_manifest(root);
         let status = build_sync_status(cfg, &manifest);
         let reloaded = load_vault_from_disk_readonly(root, device_cfg).unwrap_or_else(|_| snapshot.clone());
         return Ok(SyncRunResult {
@@ -1205,6 +1206,7 @@ pub async fn sync_vault_with_webdav(
     if root.join("vault.json").is_file() || !snapshot.boards.is_empty() {
         save_vault_to_disk(root, snapshot)?;
     }
+    let mut manifest = load_manifest(root);
 
     let client = build_http_client(cfg)?;
     let base = base_vault_url(cfg)?;
@@ -1229,6 +1231,9 @@ pub async fn sync_vault_with_webdav(
             allow_delete_propagation = false;
         }
         _ => {}
+    }
+    if manifest.remote_identity.as_deref() != Some(current_identity.as_str()) {
+        manifest.pending_remote_deletes.clear();
     }
     manifest.remote_identity = Some(current_identity);
 
@@ -1277,7 +1282,17 @@ pub async fn sync_vault_with_webdav(
     let mut deleted_remote = 0usize;
     let mut remote_only_indexed = 0usize;
 
+    let mut checked_pending_deletes = false;
     for rel in sorted_paths {
+        // Board paths sort before file paths. A pulled or externally restored
+        // board can reference a previously deleted cloud file again.
+        if !checked_pending_deletes && rel.starts_with("files/")
+            && !manifest.pending_remote_deletes.is_empty()
+        {
+            let referenced = crate::storage::registered_file_paths(root)?;
+            manifest.pending_remote_deletes.retain(|path, _| !referenced.contains(path));
+            checked_pending_deletes = true;
+        }
         let local = local_files.get(&rel);
         let remote = remote_files.get(&rel);
         let prev = manifest.files.get(&rel).cloned();
@@ -1452,6 +1467,27 @@ pub async fn sync_vault_with_webdav(
             // Case 4: Deleted locally (exists remotely + was in manifest)
             (None, Some(rem), Some(entry)) => {
                 if entry.remote_only {
+                    if allow_delete_propagation
+                        && !manifest.conflicts.iter().any(|c| c.relative_path.starts_with("boards/"))
+                    {
+                        if let Some(tag) = manifest.pending_remote_deletes.remove(&rel) {
+                            // Never treat an uncached file, changed ETag or a partial
+                            // listing as permission to delete a remote object.
+                            if rel.starts_with("files/")
+                                && entry.remote_etag.as_ref() == Some(&tag)
+                                && rem.etag.as_ref() == Some(&tag)
+                                && strong_if_match_header(&tag).is_some()
+                                && matches!(
+                                    delete_remote(&client, cfg, &base, &rel, Some(&tag)).await?,
+                                    DeleteOutcome::Deleted
+                                )
+                            {
+                                manifest.files.remove(&rel);
+                                deleted_remote += 1;
+                                continue;
+                            }
+                        }
+                    }
                     // Stay remote-only unless user pinned it offline
                     if pinned_offline.contains(&rel) {
                         let (bytes, etag) = download_bytes(&client, cfg, &base, &rel).await?;
@@ -1544,8 +1580,12 @@ pub async fn sync_vault_with_webdav(
                         }
                     }
                 } else {
-                    // Remote was edited after our last sync (or deletion propagation is disabled) -> download instead
+                    // Incomplete listings and missing validators do not prove a
+                    // remote edit. Don't restore an unchanged locally deleted file.
                     let (bytes, etag) = download_bytes(&client, cfg, &base, &rel).await?;
+                    if sha256_bytes(&bytes) == entry.sha256 {
+                        continue;
+                    }
                     let dest = safe_join(root, &rel)?;
                     commit_download(root, &dest, None, &bytes)?;
                     let meta = fs::metadata(&dest).map_err(|e| e.to_string())?;
@@ -1741,6 +1781,11 @@ pub async fn sync_vault_with_webdav(
         }
     }
 
+    manifest.pending_remote_deletes.retain(|rel, tag| {
+        manifest.files.get(rel).is_some_and(|entry| {
+            entry.remote_only && entry.remote_etag.as_ref() == Some(tag)
+        })
+    });
     manifest.last_synced_at = Some(now_iso());
     save_manifest(root, &manifest)?;
 
@@ -2593,6 +2638,111 @@ mod tests {
         });
 
         (format!("http://127.0.0.1:{}/dav", addr.port()), state)
+    }
+
+    #[tokio::test]
+    async fn changed_validator_alone_does_not_restore_a_deleted_file() {
+        let (endpoint, remote) = spawn_mock_webdav().await;
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = DeviceConfig::default();
+        cfg.webdav.enabled = true;
+        cfg.webdav.endpoint_url = endpoint;
+        cfg.webdav.remote_base_path = "/Retag".into();
+        let mut snap = crate::storage::tests::sample_snapshot(root);
+        sync_vault_with_webdav(root, &snap, &cfg).await.unwrap();
+        let path = "/dav/Retag/guides/deploy.md";
+        remote.lock().unwrap().files.get_mut(path).unwrap().1 = "retagged".into();
+        snap.cards.remove(0);
+        let result = sync_vault_with_webdav(root, &snap, &cfg).await.unwrap();
+        assert_eq!(result.deleted_remote, 0);
+        assert!(remote.lock().unwrap().files.contains_key(path));
+        assert!(!root.join("guides/deploy.md").exists());
+        assert_eq!(result.snapshot.cards.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn restored_reference_cancels_a_pending_lazy_file_deletion() {
+        let (endpoint, remote) = spawn_mock_webdav().await;
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let mut cfg = DeviceConfig::default();
+        cfg.webdav.enabled = true;
+        cfg.webdav.endpoint_url = endpoint;
+        cfg.webdav.remote_base_path = "/Restore".into();
+        cfg.webdav.large_file_threshold_mb = 0;
+        let mut snap = crate::storage::tests::sample_snapshot(first.path());
+        if let BentoCard::FileVault { data, .. } = &mut snap.cards[1] {
+            data.files[0].pinned_offline = false;
+        }
+        sync_vault_with_webdav(first.path(), &snap, &cfg).await.unwrap();
+        let root = second.path();
+        let mut pulled = pull_initial_vault_from_webdav(root, &cfg).await.unwrap().snapshot;
+        let path = root.join("boards/b1.json");
+        let before = fs::read(&path).unwrap();
+        pulled.cards.pop();
+        save_vault_to_disk(root, &pulled).unwrap();
+        assert_eq!(load_manifest(root).pending_remote_deletes.len(), 1);
+        // A restored board becomes the new baseline on reopen.
+        fs::write(path, before).unwrap();
+        let restored = load_vault_from_disk(root, &cfg).unwrap();
+        let result = sync_vault_with_webdav(root, &restored, &cfg).await.unwrap();
+        assert_eq!(result.deleted_remote, 0);
+        assert!(load_manifest(root).pending_remote_deletes.is_empty());
+        assert!(remote.lock().unwrap().files.contains_key("/dav/Restore/files/params/app.yaml"));
+    }
+
+    #[tokio::test]
+    async fn deletion_survives_reopen_and_two_device_sync_with_lazy_files() {
+        let (endpoint, remote) = spawn_mock_webdav().await;
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let cfg = |root: &Path| DeviceConfig {
+            vault_root_path: Some(root.to_string_lossy().into_owned()),
+            webdav: WebDavConfig {
+                enabled: true,
+                endpoint_url: endpoint.clone(),
+                remote_base_path: "/DeleteTest".into(),
+                large_file_threshold_mb: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let a = cfg(first.path());
+        let b = cfg(second.path());
+        let mut snap = crate::storage::tests::sample_snapshot(first.path());
+        snap.webdav = a.webdav.clone();
+        if let BentoCard::FileVault { data, .. } = &mut snap.cards[1] {
+            data.files[0].pinned_offline = false;
+            let mut other = data.files[0].clone();
+            other.id = "other".into();
+            other.relative_path = "files/params/other.yaml".into();
+            other.name = "other.yaml".into();
+            data.files.push(other);
+        }
+        let original = sync_vault_with_webdav(first.path(), &snap, &a).await.unwrap().snapshot;
+        let mut pulled = pull_initial_vault_from_webdav(second.path(), &b).await.unwrap().snapshot;
+        assert!(!second.path().join("files/params/app.yaml").exists());
+        assert!(matches!(&pulled.cards[1], BentoCard::FileVault { data, .. }
+            if data.files.iter().all(|f| f.sync_state == "remote-only")));
+        pulled.cards.clear();
+        save_vault_to_disk(second.path(), &pulled).unwrap();
+        assert_eq!(load_manifest(second.path()).pending_remote_deletes.len(), 2);
+        let reopened = load_vault_from_disk(second.path(), &b).unwrap();
+        let other = "/dav/DeleteTest/files/params/other.yaml";
+        remote.lock().unwrap().files.insert(other.into(), (b"new".to_vec(), "new-tag".into()));
+        let pushed = sync_vault_with_webdav(second.path(), &reopened, &b).await.unwrap();
+        assert_eq!(pushed.deleted_remote, 2); // guide and unchanged uncached file
+        assert!(pushed.snapshot.cards.is_empty());
+        assert!(load_manifest(second.path()).pending_remote_deletes.is_empty());
+        let again = sync_vault_with_webdav(second.path(), &pushed.snapshot, &b).await.unwrap();
+        assert_eq!(again.deleted_remote, 0);
+        assert!(remote.lock().unwrap().files.contains_key(other));
+        let refreshed = sync_vault_with_webdav(first.path(), &original, &a).await.unwrap();
+        assert!(refreshed.snapshot.cards.is_empty());
+        assert!(!first.path().join("files/params/app.yaml").exists());
+        assert!(!first.path().join("guides/deploy.md").exists());
+        assert_eq!(fs::read(first.path().join("files/params/other.yaml")).unwrap(), b"new");
     }
 
     #[tokio::test]
